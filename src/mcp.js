@@ -6,6 +6,7 @@ import { rpc } from './transport.js';
 import { errorObject, fail } from './errors.js';
 import { prepareScreenshotPath, saveScreenshot } from './screenshots.js';
 import { requireCaptureOptions } from './capture-options.js';
+import { renderOwnedDocument } from './document-renderer.js';
 const server = new McpServer({ name: 'paired-browser', version: '0.2.1' });
 // This adapter has one workspace/session context. It cannot silently select another workspace.
 let activeSession = process.env.PAIRED_BROWSER_SESSION || null;
@@ -77,6 +78,11 @@ tool('browser_screenshot', 'Capture target-bound page PNG; never raise/restore/r
   }
   if (typeof image?.data !== 'string' || image.mimeType !== 'image/png') return text(response);
   return { content: [{ type: 'text', text: JSON.stringify({ page: response.page, mimeType: image.mimeType, ...(image.capture?{capture:image.capture}:{}), ...(target ? { savedPath: image.savedPath, bytesSaved: image.bytesSaved, width: image.width, height: image.height } : {}) }) }, { type: 'image', data: image.data, mimeType: image.mimeType }] };
+});
+tool('browser_render_document', 'Explicitly re-render the owned static document in temporary headless Edge, independent of Windows desktop visibility. Uses the measured viewport, device scale, screen media, locale, and timezone. Returns a real PNG labelled offscreen-document, NOT a screenshot of the live tab; cookies, live DOM, and form state are not copied. Never activates or changes the paired window. Optional unique CSS selector captures a figure; fullPage captures the document instead of the current scroll viewport. Optional workspace PNG path never overwrites. Not an automatic live-capture fallback.', { ...page, selector: z.string().min(1).max(4000).optional(), fullPage: z.boolean().optional(), timeout: z.number().int().min(1).max(30000).optional(), path: z.string().min(1).optional() }, async args => {
+  const response = await renderOwnedDocument({ ...args, sessionId: await sessionId() }, { rpc });
+  const { data, ...metadata } = response.result;
+  return { content: [{ type: 'text', text: JSON.stringify({ page: response.page, ...metadata }) }, { type: 'image', data, mimeType: 'image/png' }] };
 });
 tool('browser_close', 'Close an owned page. Borrowed pages are released without closing the user’s tab.', page, async args => text(await action('page.close', args)));
 tool('browser_pin', 'Preserve an owned deliverable tab when ending the session.', { ...page, pinned: z.boolean().optional() }, async args => text(await action('page.pin', args)));

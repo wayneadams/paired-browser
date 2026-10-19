@@ -103,12 +103,17 @@ test('CLI subprocess doctor returns structured broker state', async t => {
   assert.equal(code, 0, errors);
   assert.equal(JSON.parse(output).windows.length, 2);
 });
-test('expanded MCP registers 44 tools and dispatches scoped CDP/date/navigation requests', async t => {
+test('expanded MCP registers 45 tools and dispatches scoped CDP/date/navigation requests', async t => {
   const { state } = await setup(t); const b = await bridge(t, state, { expanded: true });
   const transport = new StdioClientTransport({ command: process.execPath, args: [path.join(root, 'src', 'mcp.js')], env: { ...process.env, PAIRED_BROWSER_PIPE: state.pipe, PAIRED_BROWSER_TOKEN: state.token, PAIRED_BROWSER_WORKSPACE: 'C:\\workspace' }, stderr: 'pipe' });
   const client = new Client({ name: 'expanded-tool-verification', version: '1.0.0' }); t.after(() => client.close());
-  await client.connect(transport); const tools = await client.listTools(); assert.equal(tools.tools.length, 44);
-  for (const name of ['browser_type','browser_set_combobox','browser_upload_file','browser_get_new_tab','browser_select_frame','browser_extract_list','browser_download_status']) assert.ok(tools.tools.some(t=>t.name===name));
+  await client.connect(transport); const tools = await client.listTools(); assert.equal(tools.tools.length, 45);
+  for (const name of ['browser_type','browser_set_combobox','browser_upload_file','browser_get_new_tab','browser_select_frame','browser_extract_list','browser_download_status','browser_render_document']) assert.ok(tools.tools.some(t=>t.name===name));
+  const renderTool = tools.tools.find(t => t.name === 'browser_render_document');
+  assert.equal(renderTool.inputSchema.properties.fullPage.type, 'boolean');
+  assert.equal(renderTool.inputSchema.properties.selector.type, 'string');
+  const invalidRender = await client.callTool({ name: 'browser_render_document', arguments: { selector: 'figure', fullPage: true } });
+  assert.equal(invalidRender.isError, true); assert.equal(JSON.parse(invalidRender.content[0].text).error.code, 'INVALID_RENDER_OPTIONS');
   assert.equal((await client.callTool({ name:'browser_open', arguments:{url:'https://example.com/'}})).isError,undefined);
   for (const [name,args] of [['browser_hover',{selector:'#button',activate:true}],['browser_click',{selector:'#button',mode:'cdp'}],['browser_set_date',{selector:'#date',date:'2028-02-29'}],['browser_navigate',{url:'https://example.com/next'}]]) {
     const result = await client.callTool({name,arguments:args}); assert.ok(!result.isError,JSON.stringify(result));

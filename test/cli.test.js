@@ -7,6 +7,7 @@ test('CLI parses quoted path options and flags without guessing unknown options'
   assert.throws(() => parse(['--unknown']), { code: 'INVALID_ARGUMENT' });
   assert.throws(() => parse(['--session']), { code: 'INVALID_ARGUMENT' });
   assert.throws(() => parse(['--foreground=true']), { code: 'INVALID_ARGUMENT' });
+  assert.deepEqual(parse(['render-document', '--session', 'owned-session', '--selector', 'figure:nth-of-type(2)', '--output', 'scratch/figure.png', '--full-page']), { words: ['render-document'], options: { session: 'owned-session', selector: 'figure:nth-of-type(2)', output: 'scratch/figure.png', 'full-page': true } });
 });
 test('token authentication rejects absent, wrong, and type-confused tokens', () => {
   assert.equal(authorized('abc', 'abc'), true);

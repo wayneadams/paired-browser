@@ -13,7 +13,7 @@ This repository contains the implemented native helper, broker, extension, CLI, 
 - **Optional VS Code UI companion:** user-command editor registration and workspace environment for subsequent integrated terminals. It does not guess the foreground window during agent tool calls.
 - **Tests:** deterministic routing/ownership/lifecycle regressions, extension API mocks, real named-pipe RPC, real native-host processes, and an actual MCP SDK stdio client.
 
-The browser engine is a new extension rather than a wholesale Agent360 fork. Its MIT source was inspected while implementing related capabilities; no source was copied. The 44-tool interface covers the requested interaction, form, file, and navigation groups but does **not** claim complete Agent360 or Playwright parity. Human-assistance, cookies/storage helpers, provider-token extraction, and Agent360 diagnostics are separate future work. See `THIRD_PARTY_NOTICES`.
+The browser engine is a new extension rather than a wholesale Agent360 fork. Its MIT source was inspected while implementing related capabilities; no source was copied. The 45-tool interface covers the requested interaction, form, file, navigation, and explicit static-document rendering groups but does **not** claim complete Agent360 or Playwright parity. Human-assistance, cookies/storage helpers, provider-token extraction, and Agent360 diagnostics are separate future work. See `THIRD_PARTY_NOTICES`.
 
 ## Requirements and build
 
@@ -135,6 +135,28 @@ To activate the new capture code, reload the unpacked **Paired Browser Bridge** 
 
 Primary implementation references: Chromium [Page handler](https://github.com/chromium/chromium/blob/main/content/browser/devtools/protocol/page_handler.cc), [Windows snapshot backend](https://github.com/chromium/chromium/blob/main/ui/snapshot/snapshot_win.cc), and [focus-emulation handler](https://github.com/chromium/chromium/blob/main/content/browser/devtools/protocol/emulation_handler.cc). New timeout/pending/emulation behavior is automated-test verified, not a guarantee for every cloaked window, minimized window, or site.
 
+### Explicit static-document rendering
+
+Use `browser_render_document` when a separately reloaded static document is acceptable. This is a separate mode, never an automatic fallback from `browser_screenshot`:
+
+```json
+{"pageId":"<owned-page-handle>","selector":"figure:nth-of-type(2)"}
+```
+
+The tool reads the document URL, viewport, device scale, scroll position, color scheme, reduced-motion/forced-colors preferences, locale, and timezone through the existing owned-page route. It launches a temporary **headless Edge** instance with an empty browser context, reloads the URL using screen media, waits for fonts and visible images, and returns a real PNG as an MCP image. It never activates, navigates, resizes, or attaches a new debugger to the live Edge tab. The worker closes after success, failure, or a bounded timeout (default 30 seconds).
+
+Without a selector it captures the copied viewport and scroll position. `fullPage:true` captures the full document instead; `selector` and `fullPage:true` cannot be combined. A selector must match exactly one element. Optional `path` uses the same workspace-scoped PNG validation and no-overwrite behavior as screenshot saving. Oversized images are refused. Lazy images outside the selected viewport are not forced to load; `incompleteImages` reports images that are incomplete or broken in the reloaded document.
+
+Results explicitly report `render.mode:"offscreen-document"`, `sourceReloaded:true`, `liveStateCopied:false`, and `authenticationStateCopied:false`, plus source/rendered URLs, dimensions, viewport, media settings, and browser version. This proves how a **separate loading of the document** renders. It does not copy cookies, authentication, modified live DOM, form values, open menus, or canvas state from the original tab. Dynamic content or redirects can differ. Use `browser_screenshot` when exact live-tab appearance is required; its cloaked-window limits are unchanged.
+
+CLI equivalent, using an existing session and owned document:
+
+```powershell
+node src/cli.js render-document --session $SessionId --page $PageId --selector "figure:nth-of-type(2)" --output "scratch/figure.png"
+```
+
+The renderer uses the installed Edge binary through `playwright-core`; no browser download or persistent profile is used. `npm ci` installs the library. Reconnect the `paired-browser` MCP adapter to discover the new tool. **No broker restart, extension reload, new Edge permission, or native-host registration is required for this mode.** Existing live screenshot controls still have their separate extension-version requirement.
+
 `node src/cli.js --help` lists commands. `rpc <method> --json <object>` exposes the protocol for local tooling; it is not an unauthenticated endpoint.
 
 Examples of the expanded CLI:
@@ -166,10 +188,10 @@ These assume `PAIRED_BROWSER_SESSION` is set as above. CDP input defaults to rej
 
 The MCP adapter derives the host workspace from `PAIRED_BROWSER_WORKSPACE`, not an arbitrary worktree directory. Set that value per host workspace. For duplicate editor instances, also set `PAIRED_BROWSER_EDITOR_HWND`, or register the instance through the companion. Optional `PAIRED_BROWSER_PROFILE_ID` and `PAIRED_BROWSER_WINDOW_ID` disambiguate Edge candidates. Do not configure one fixed workspace globally and expect it to represent every VS Code window.
 
-Available tools (44):
+Available tools (45):
 
 - **Routing/lifecycle:** `browser_status`, `browser_session`, `browser_open`, `browser_tabs`, `browser_adopt`, `browser_close`, `browser_pin`, `browser_activate`, `browser_get_new_tab`, `browser_switch_tab`.
-- **Reading/debugging:** `browser_snapshot`, `browser_evaluate`, `browser_screenshot`, `browser_console`, `browser_network`, `browser_dialog`.
+- **Reading/debugging:** `browser_snapshot`, `browser_evaluate`, `browser_screenshot`, `browser_render_document`, `browser_console`, `browser_network`, `browser_dialog`.
 - **Interaction:** `browser_click`, `browser_fill`, `browser_select`, `browser_type`, `browser_press_key`, `browser_hover`, `browser_double_click`, `browser_right_click`, `browser_scroll`, `browser_drag`, `browser_drop_data`.
 - **Forms:** `browser_set_date`, `browser_set_combobox`, `browser_select_option`, `browser_check`.
 - **Navigation:** `browser_navigate`, `browser_back`, `browser_reload`, `browser_list_frames`, `browser_select_frame`, `browser_wait`, `browser_wait_for_network`, `browser_extract_list`.
@@ -189,7 +211,7 @@ The default repository path is the current user's `workspace\paired-browser`; ch
 
 - Identity: editor HWND + PID + process start time, current desktop GUID, profile identity, fresh bridge epoch, Edge HWND identity, explicit browser `windowId`, and opaque session/page handles.
 - Empty/nil GUIDs, helper windows, failed COM lookup, and unreadable process start time are not eligible. Cloaked windows remain eligible.
-- No global current/last-focused window fallback. Live-tab operations do not launch browser windows/profiles, switch desktops, restore, move, or resize windows.
+- No global current/last-focused window fallback. Live-tab operations do not launch browser windows/profiles, switch desktops, restore, move, or resize windows. Only the explicit `browser_render_document` mode launches a disposable headless renderer; it does not use the real Edge profile or claim to capture live state.
 - Before and after dispatch, verify native route identity. The extension verifies the tab's actual containing window before and after tab actions. An in-flight user drag cannot be frozen; errors report that the effect may have occurred.
 - Duplicate window/tab inventory IDs and already-leased newly-created tab IDs are rejected. Mapping invalidation during native discovery prevents dispatch.
 - Session operations serialize; activation-sensitive operations serialize per window. Borrowed/owned pages have exclusive leases. No blind retries of mutations after timeout or disconnect.
@@ -205,7 +227,9 @@ Local token authentication protects the control endpoint from unauthenticated pi
 
 ## Known limits and live acceptance gate
 
-**Verified automatically:** native discovery on this machine, C# framing/authentication/duplex tests, Node routing/ownership/concurrency tests, 44-tool MCP SDK discovery and scoped commands, CLI subprocess output, chunked screenshot transport, serialized frame/form/input/file DOM helpers, filesystem boundary checks, chooser guards, shared-deadline regressions, and extension behavior against mocked Chrome/CDP APIs.
+**Verified automatically:** native discovery on this machine, C# framing/authentication/duplex tests, Node routing/ownership/concurrency tests, 45-tool MCP SDK discovery and scoped commands, CLI subprocess output, chunked screenshot transport, serialized frame/form/input/file DOM helpers, filesystem boundary checks, chooser guards, shared-deadline regressions, extension behavior against mocked Chrome/CDP APIs, and offscreen-render option/provenance/output/cleanup tests with an injected browser.
+
+**Verified live for offscreen document rendering:** actual MCP image delivery and CLI PNG saving of two figures from a static HTML brief using headless Edge 154.0.4258.37, at a copied 1527 × 1523 CSS-pixel viewport and 1.25 device scale. The paired Edge window was cloaked before and after both renders. Its desktop, geometry, owned pages, and source URL/title/scroll/viewport were unchanged. Both PNGs were visually inspected. This does not establish cloaked live-tab screenshot success.
 
 **Previously verified in live Edge (0.1):** automatic mapping of four existing Edge windows, scoped MCP open/read/evaluate, synthetic form fill/select/click on an owned test page, a real PNG capture from a hidden tab, and cleanup leaving existing tabs/window geometry unchanged. A foreground-window change was observed during that run; its cause was not isolated, so complete focus neutrality is not claimed.
 
