@@ -111,6 +111,16 @@ node .\src\cli.js screenshot --session $SessionId --output ".\capture.png"
 
 Screenshot files are written only when explicitly requested with `--output`, never overwritten. Otherwise screenshots are returned as base64 JSON. Borrowing a user tab is explicit: `adopt <tabId>`. A borrowed tab has an exclusive lease; `close` releases it without closing it. `pin` preserves owned deliverables on normal session end. `session end --no-cleanup` releases broker handles without closing any tab, useful after a stale/disconnected route.
 
+The MCP `browser_screenshot` tool also accepts an optional `path`:
+
+```json
+{"pageId":"<owned-page-handle>","path":"scratch/render-check.png"}
+```
+
+Absolute PNG paths inside the session's workspace folders are also accepted. Relative paths use the first declared workspace folder; saved multi-root workspace files use their configured folders, not the workspace file's parent directory. Missing parent directories are created. Existing files are never overwritten, and paths that escape through traversal or junctions are rejected. The tool returns both the image and `savedPath`, `bytesSaved`, `width`, and `height` metadata. Without `path`, capture remains in memory as before. Filesystem validation does not freeze concurrent changes by other same-user processes.
+
+Screenshot saving is implemented in the MCP adapter, not the Edge extension. Reconnect Kilo's `paired-browser` MCP to pick up the new parameter; no extension reload, native-host reinstall, or broker restart is needed for this change. Treat review screenshots as intermediates and delete them when the task is finished unless the user asked to keep them.
+
 `node src/cli.js --help` lists commands. `rpc <method> --json <object>` exposes the protocol for local tooling; it is not an unauthenticated endpoint.
 
 Examples of the expanded CLI:

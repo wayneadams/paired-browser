@@ -3,7 +3,8 @@ import { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';
 import { StdioServerTransport } from '@modelcontextprotocol/sdk/server/stdio.js';
 import { z } from 'zod';
 import { rpc } from './transport.js';
-import { errorObject } from './errors.js';
+import { errorObject, fail } from './errors.js';
+import { prepareScreenshotPath, saveScreenshot } from './screenshots.js';
 const server = new McpServer({ name: 'paired-browser', version: '0.2.0' });
 // This adapter has one workspace/session context. It cannot silently select another workspace.
 let activeSession = process.env.PAIRED_BROWSER_SESSION || null;
@@ -46,11 +47,23 @@ tool('browser_evaluate', 'Evaluate a JavaScript expression in this owned page/fr
 tool('browser_click', 'Click using synthetic DOM by default, or mode:cdp for measured browser mouse events. CDP needs active tab and top-frame coordinates; no hidden focus or retry.', { ...input, ...point, ...mods, mode: z.enum(['dom', 'cdp']).optional() }, async args => text(await action(args.mode === 'cdp' ? 'page.pointer_click' : 'page.click', args)));
 tool('browser_fill', 'Fill a CSS-selected input with framework-aware synthetic DOM events. Never blindly repeats input.', { ...framed, selector: z.string(), value: z.string() }, async args => text(await action('page.fill', args)));
 tool('browser_select', 'Select an option by value using synthetic DOM events.', { ...framed, selector: z.string(), value: z.string() }, async args => text(await action('page.select', args)));
-tool('browser_screenshot', 'Capture target-bound page PNG; never raise/restore/resize windows. Optional activate explicitly activates only this tab. Image is returned inline.', { ...page, activate: z.boolean().optional() }, async args => {
+tool('browser_screenshot', 'Capture target-bound page PNG; never raise/restore/resize windows. Optional activate explicitly activates only this tab. Optional workspace path saves PNG without overwrite; image is still returned.', { ...page, path: z.string().min(1).optional(), activate: z.boolean().optional() }, async args => {
+  const owner = await sessionId();
+  let target;
+  if (args.path !== undefined) {
+    const listing = await rpc('session.list');
+    const session = listing.sessions.find(s => s.sessionId === owner);
+    if (!session) fail('SESSION_MISSING', 'Screenshot session is no longer active.');
+    target = await prepareScreenshotPath(args.path, session.workspace);
+  }
   const response = await action('page.screenshot', args);
   const image = response.result;
+  if (target) {
+    if (response.page.sessionId !== owner) fail('SESSION_CHANGED', 'Session changed during capture; no file was saved.');
+    Object.assign(image, await saveScreenshot(image, target));
+  }
   if (typeof image?.data !== 'string' || image.mimeType !== 'image/png') return text(response);
-  return { content: [{ type: 'text', text: JSON.stringify({ page: response.page, mimeType: image.mimeType }) }, { type: 'image', data: image.data, mimeType: image.mimeType }] };
+  return { content: [{ type: 'text', text: JSON.stringify({ page: response.page, mimeType: image.mimeType, ...(target ? { savedPath: image.savedPath, bytesSaved: image.bytesSaved, width: image.width, height: image.height } : {}) }) }, { type: 'image', data: image.data, mimeType: image.mimeType }] };
 });
 tool('browser_close', 'Close an owned page. Borrowed pages are released without closing the user’s tab.', page, async args => text(await action('page.close', args)));
 tool('browser_pin', 'Preserve an owned deliverable tab when ending the session.', { ...page, pinned: z.boolean().optional() }, async args => text(await action('page.pin', args)));

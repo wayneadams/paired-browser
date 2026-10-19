@@ -4,7 +4,7 @@ import { fileURLToPath } from 'node:url';
 import { parse } from 'jsonc-parser';
 import { fail } from './errors.js';
 const compare = value => process.platform === 'win32' ? value.toLowerCase() : value;
-async function resolveWorkspaceRoots(workspace, unavailableCode = 'WORKSPACE_UNAVAILABLE') {
+export async function resolveWorkspaceRoots(workspace, unavailableCode = 'WORKSPACE_UNAVAILABLE') {
   let roots;
   try {
     const stat = await fs.stat(workspace);

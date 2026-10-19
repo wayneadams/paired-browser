@@ -24,7 +24,7 @@ async function setup(t) {
   t.after(async () => { await broker.close(); if (process.platform !== 'win32') await fs.unlink(state.pipe).catch(() => {}); });
   return { state, router, broker };
 }
-async function bridge(t, state, { chunked = false, expanded = false } = {}) {
+async function bridge(t, state, { chunked = false, expanded = false, png = false } = {}) {
   const meta = { version: 1, bridgeId: randomUUID(), profileId: randomUUID(), epoch: randomUUID(), auth: state.token, native: { origin, parentWindow: '0' }, ...(expanded ? { capabilities: [...PAGE_OPERATIONS], metadataVersion: 2, extensionVersion: '0.2.0' } : {}) };
   const socket = net.createConnection(state.pipe);
   const waiters = [];
@@ -41,7 +41,7 @@ async function bridge(t, state, { chunked = false, expanded = false } = {}) {
     let result;
     if (message.operation === 'tabs') result = { tabs };
     else if (message.operation === 'open') { result = { tabId: nextTab++, windowId: message.windowId, url: message.args.url, title: 'Test' }; tabs.push(result); }
-    else if (message.operation === 'screenshot') result = { mimeType: 'image/png', data: 'A'.repeat(600000) };
+    else if (message.operation === 'screenshot') result = { mimeType: 'image/png', data: png ? 'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMB/6X2dXkAAAAASUVORK5CYII=' : 'A'.repeat(600000) };
     else result = { ok: true, operation: message.operation };
     const envelope = { kind: 'result', version: 1, id: message.id, result };
     if (chunked && message.operation === 'screenshot') {
@@ -120,4 +120,20 @@ test('oversized native control command is rejected before dispatch without disco
   const session = await rpc('session.start',{workspace:'C:\\workspace'},{state}); await rpc('page.open',{sessionId:session.sessionId,url:'https://example.com/'},{state});
   await assert.rejects(rpc('page.evaluate',{sessionId:session.sessionId,expression:'x'.repeat(1024*1024)},{state}),{code:'MESSAGE_TOO_LARGE'});
   assert.equal(b.calls.some(c=>c.operation==='evaluate'),false);assert.equal((await rpc('doctor',{}, {state})).bridges.length,1);
+});
+test('MCP screenshot path saves PNG while still returning an image, with no overwrite or outside-root capture',async t=>{
+  const scratch=path.join(root,'scratch');await fs.mkdir(scratch,{recursive:true});const workspace=await fs.mkdtemp(path.join(scratch,'mcp-screenshot-'));
+  t.after(async()=>{const resolved=path.resolve(workspace);assert.ok(resolved.startsWith(path.resolve(scratch)+path.sep));await fs.rm(resolved,{recursive:true,force:true});await fs.rmdir(scratch).catch(()=>{});});
+  const {state}=await setup(t);const b=await bridge(t,state,{png:true});
+  const client=new Client({name:'screenshot-path-verification',version:'1.0.0'});t.after(()=>client.close());
+  await client.connect(new StdioClientTransport({command:process.execPath,args:[path.join(root,'src','mcp.js')],env:{...process.env,PAIRED_BROWSER_PIPE:state.pipe,PAIRED_BROWSER_TOKEN:state.token,PAIRED_BROWSER_WORKSPACE:workspace,PAIRED_BROWSER_EDITOR_HWND:'1'},stderr:'pipe'}));
+  const tools=await client.listTools();assert.equal(tools.tools.find(t=>t.name==='browser_screenshot').inputSchema.properties.path.type,'string');
+  assert.ok(!(await client.callTool({name:'browser_open',arguments:{url:'https://example.com'}})).isError);
+  const result=await client.callTool({name:'browser_screenshot',arguments:{path:'review/capture.png'}});assert.ok(!result.isError,JSON.stringify(result));
+  const metadata=JSON.parse(result.content.find(c=>c.type==='text').text),image=result.content.find(c=>c.type==='image');
+  assert.equal(metadata.savedPath,path.join(await fs.realpath(workspace),'review','capture.png'));assert.equal(metadata.width,1);assert.equal(metadata.height,1);
+  assert.deepEqual(await fs.readFile(metadata.savedPath),Buffer.from(image.data,'base64'));
+  const existing=await client.callTool({name:'browser_screenshot',arguments:{path:'review/capture.png'}});assert.equal(existing.isError,true);assert.equal(JSON.parse(existing.content[0].text).error.code,'SCREENSHOT_EXISTS');
+  const outside=await client.callTool({name:'browser_screenshot',arguments:{path:'../outside.png'}});assert.equal(outside.isError,true);assert.equal(JSON.parse(outside.content[0].text).error.code,'SCREENSHOT_OUTSIDE_WORKSPACE');
+  assert.equal(b.calls.filter(c=>c.operation==='screenshot').length,1);
 });
