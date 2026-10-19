@@ -109,6 +109,11 @@ test('expanded MCP registers 45 tools and dispatches scoped CDP/date/navigation 
   const client = new Client({ name: 'expanded-tool-verification', version: '1.0.0' }); t.after(() => client.close());
   await client.connect(transport); const tools = await client.listTools(); assert.equal(tools.tools.length, 45);
   for (const name of ['browser_type','browser_set_combobox','browser_upload_file','browser_get_new_tab','browser_select_frame','browser_extract_list','browser_download_status','browser_render_document']) assert.ok(tools.tools.some(t=>t.name===name));
+  const screenshotTool = tools.tools.find(t => t.name === 'browser_screenshot');
+  assert.match(screenshotTool.description, /browser_activate.*activate:true/);
+  assert.match(screenshotTool.description, /cloaked/);
+  assert.match(screenshotTool.inputSchema.properties.activate.description, /live screenshots/);
+  assert.match(tools.tools.find(t => t.name === 'browser_activate').description, /before live screenshots/);
   const renderTool = tools.tools.find(t => t.name === 'browser_render_document');
   assert.equal(renderTool.inputSchema.properties.fullPage.type, 'boolean');
   assert.equal(renderTool.inputSchema.properties.selector.type, 'string');

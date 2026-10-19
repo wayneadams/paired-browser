@@ -98,7 +98,7 @@ node .\src\cli.js pin
 node .\src\cli.js session end
 ```
 
-Every `open` creates a new session-owned tab. It does not replace the user's current page. `--foreground` means **activate the tab within its window**, not focus Edge or switch desktops. Reading and synthetic DOM operations normally use inactive tabs.
+Every `open` creates a new session-owned tab. It does not replace the user's current page. `--foreground` means **activate the tab within its window**, not focus Edge or switch desktops. Reading and synthetic DOM operations normally use inactive tabs. For live screenshots, explicitly select the owned tab first as described below.
 
 Use `--editor-hwnd` when folder-title inference is ambiguous. `--profile` and `--window` disambiguate multiple eligible Edge windows on one desktop. `doctor` supplies the live IDs; do not hard-code yesterday's HWND.
 
@@ -106,7 +106,7 @@ Use `--editor-hwnd` when folder-title inference is ambiguous. `--profile` and `-
 node .\src\cli.js session start --workspace "C:\Users\Administrator\workspace" --editor-hwnd $EditorHwnd --profile $ProfileId --window $WindowId
 node .\src\cli.js click "button[type=submit]" --session $SessionId
 node .\src\cli.js fill "input[name=email]" "person@example.com" --session $SessionId
-node .\src\cli.js screenshot --session $SessionId --output ".\capture.png"
+node .\src\cli.js screenshot --session $SessionId --activate --output ".\capture.png"
 ```
 
 Screenshot files are written only when explicitly requested with `--output`, never overwritten. Otherwise screenshots are returned as base64 JSON. Borrowing a user tab is explicit: `adopt <tabId>`. A borrowed tab has an exclusive lease; `close` releases it without closing it. `pin` preserves owned deliverables on normal session end. `session end --no-cleanup` releases broker handles without closing any tab, useful after a stale/disconnected route.
@@ -114,7 +114,7 @@ Screenshot files are written only when explicitly requested with `--output`, nev
 The MCP `browser_screenshot` tool also accepts an optional `path`:
 
 ```json
-{"pageId":"<owned-page-handle>","path":"scratch/render-check.png"}
+{"pageId":"<owned-page-handle>","activate":true,"path":"scratch/render-check.png"}
 ```
 
 Absolute PNG paths inside the session's workspace folders are also accepted. Relative paths use the first declared workspace folder; saved multi-root workspace files use their configured folders, not the workspace file's parent directory. Missing parent directories are created. Existing files are never overwritten, and paths that escape through traversal or junctions are rejected. The tool returns both the image and `savedPath`, `bytesSaved`, `width`, and `height` metadata. Without `path`, capture remains in memory as before. Filesystem validation does not freeze concurrent changes by other same-user processes.
@@ -123,7 +123,15 @@ Screenshot saving is implemented in the MCP adapter, not the Edge extension. Rec
 
 ### Capture timeouts and off-desktop windows (0.2.1)
 
-Capture has a dedicated 20-second default budget, still bounded by the broker's command deadline. Renderer painting does not guarantee that a compositor surface is presented. `CAPTURE_UNAVAILABLE` therefore remains possible with a longer timeout. Error details include tab activity, page visibility, timeout, pending-request status, and available native cloaking/minimization information. Tab activation is explicit; omitted `activate` leaves tab selection unchanged. Report capture limitations rather than changing the OS window or desktop.
+**Recommended live screenshot workflow: select the owned tab before capturing it.** Use `browser_activate` with the owned `pageId`, then `browser_screenshot` with that same `pageId`. Alternatively, request explicit tab selection in the screenshot call:
+
+```json
+{"pageId":"<owned-page-handle>","activate":true,"timeout":20000,"path":"scratch/render-check.png"}
+```
+
+This selects only the tab within its paired window. It does not focus, raise, restore, move, or resize the OS window or switch desktops. A tab can be selected while Edge remains DWM-cloaked on another Windows desktop. Do not treat cloaking alone as a reason to skip live capture or switch to a separate browser. These are caller instructions, not an automatic activation or retry: omitted `activate` still leaves tab selection unchanged. For the CLI, use `screenshot --activate`, or run `activate` for the same owned page first.
+
+Capture has a dedicated 20-second default budget, still bounded by the broker's command deadline. Renderer painting does not guarantee that a compositor surface is presented. `CAPTURE_UNAVAILABLE` therefore remains possible after tab selection or with a longer timeout. Error details include tab activity, page visibility, timeout, pending-request status, and available native cloaking/minimization information. If the selected-tab capture still fails, report the limitation; do not rescue it by changing the OS window or desktop.
 
 `focusEmulation:true` is an explicit experiment: it temporarily uses `Emulation.setFocusEmulationEnabled` for the owned page, captures its renderer surface, and restores the prior setting. It changes page-visible focus/visibility and can affect application behavior, but does not raise the OS window or override dimensions. It is not a verified cure for cloaked-window capture. Cleanup failure is reported instead of claiming normal screenshot success.
 
@@ -133,11 +141,11 @@ We deliberately do not fall back to `captureVisibleTab`, `fromSurface:false`, wi
 
 To activate the new capture code, reload the unpacked **Paired Browser Bridge** extension and reconnect Kilo's MCP. No new permissions, native-host registration, or broker restart is needed. Coordinate the reload with other agents because their old session/page handles become stale. These runtime reloads are not performed automatically.
 
-Primary implementation references: Chromium [Page handler](https://github.com/chromium/chromium/blob/main/content/browser/devtools/protocol/page_handler.cc), [Windows snapshot backend](https://github.com/chromium/chromium/blob/main/ui/snapshot/snapshot_win.cc), and [focus-emulation handler](https://github.com/chromium/chromium/blob/main/content/browser/devtools/protocol/emulation_handler.cc). New timeout/pending/emulation behavior is automated-test verified, not a guarantee for every cloaked window, minimized window, or site.
+Primary implementation references: Chromium [Page handler](https://github.com/chromium/chromium/blob/main/content/browser/devtools/protocol/page_handler.cc), [Windows snapshot backend](https://github.com/chromium/chromium/blob/main/ui/snapshot/snapshot_win.cc), and [focus-emulation handler](https://github.com/chromium/chromium/blob/main/content/browser/devtools/protocol/emulation_handler.cc). New timeout/pending/emulation behavior is automated-test verified. Selected-tab capture has the limited live evidence recorded below; it is not a guarantee for every cloaked window, minimized window, or site.
 
 ### Explicit static-document rendering
 
-Use `browser_render_document` when a separately reloaded static document is acceptable. This is a separate mode, never an automatic fallback from `browser_screenshot`:
+For an owned HTML brief, try the select-first live screenshot workflow above. Use `browser_render_document` only when a separately reloaded static document is acceptable, such as when live capture remains unavailable after tab selection. This is a separate mode, never an automatic fallback from `browser_screenshot`:
 
 ```json
 {"pageId":"<owned-page-handle>","selector":"figure:nth-of-type(2)"}
@@ -228,6 +236,8 @@ Local token authentication protects the control endpoint from unauthenticated pi
 ## Known limits and live acceptance gate
 
 **Verified automatically:** native discovery on this machine, C# framing/authentication/duplex tests, Node routing/ownership/concurrency tests, 45-tool MCP SDK discovery and scoped commands, CLI subprocess output, chunked screenshot transport, serialized frame/form/input/file DOM helpers, filesystem boundary checks, chooser guards, shared-deadline regressions, extension behavior against mocked Chrome/CDP APIs, and offscreen-render option/provenance/output/cleanup tests with an injected browser.
+
+**Verified live for selected-tab capture (2026-10-18, extension 0.2.1):** an inactive owned test tab timed out after 10 seconds while its paired Edge window was cloaked. A fresh owned test tab was then explicitly selected inside that same cloaked window. Its live renderer-surface screenshot showed the newly added marker `9DBEE74D`; capture metadata reported `tabActive:true`, `pageHasFocus:false`, and focus emulation disabled. Native checks before and after showed the window remained cloaked, not minimized, with unchanged desktop and geometry. No window raising/restoring/moving/resizing or desktop switching was used. This validates the selected-tab workflow on one simple test page, not reliable capture across all applications or minimized windows.
 
 **Verified live for offscreen document rendering:** actual MCP image delivery and CLI PNG saving of two figures from a static HTML brief using headless Edge 154.0.4258.37, at a copied 1527 × 1523 CSS-pixel viewport and 1.25 device scale. The paired Edge window was cloaked before and after both renders. Its desktop, geometry, owned pages, and source URL/title/scroll/viewport were unchanged. Both PNGs were visually inspected. This does not establish cloaked live-tab screenshot success.
 
