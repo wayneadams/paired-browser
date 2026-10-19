@@ -9,6 +9,7 @@ export function domOperation(operation, args) {
     return elements[0];
   };
   try {
+    if (Number.isFinite(args.deadline) && Date.now() >= args.deadline && operation !== 'snapshot') return fail('OPERATION_TIMEOUT', 'Command deadline expired before DOM input.');
     if (operation === 'snapshot') {
       const nodes = [];
       const candidates = document.querySelectorAll('h1,h2,h3,h4,h5,h6,a,button,input,textarea,select,[role],[aria-label],summary');

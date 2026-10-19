@@ -1,7 +1,8 @@
 import path from 'node:path';
 import { randomUUID } from 'node:crypto';
 import { fail } from './errors.js';
-const PAGE_OPERATIONS = new Set(['open', 'tabs', 'close', 'snapshot', 'evaluate', 'click', 'fill', 'select', 'screenshot', 'console', 'network', 'dialog', 'activate']);
+import { PAGE_OPERATIONS, LEGACY_OPERATIONS, ACTIVE_INPUT_OPERATIONS } from './capabilities.js';
+import { validateUploadFiles, validateDownloadFilename } from './file-policy.js';
 const GUID_ZERO = '00000000-0000-0000-0000-000000000000';
 const processIs = (w, name) => w.process?.toLowerCase() === name.toLowerCase();
 const identity = w => ({ hwnd: String(w.hwnd), pid: w.pid, startTime: w.startTime });
@@ -32,7 +33,8 @@ export class Router {
   registerBridge(meta, dispatch, connection) {
     for (const key of ['bridgeId', 'profileId', 'epoch']) if (typeof meta[key] !== 'string' || !meta[key] || meta[key].length > 128) fail('INVALID_BRIDGE', `Missing or invalid ${key}.`);
     if (this.bridges.has(meta.bridgeId)) fail('BRIDGE_ALREADY_CONNECTED', 'Bridge identity is already connected. Use a fresh connection identity.');
-    const bridge = { bridgeId: meta.bridgeId, profileId: meta.profileId, epoch: meta.epoch, dispatch, connection, windows: [], inventoryAt: null };
+    if (meta.capabilities !== undefined && (!Array.isArray(meta.capabilities) || meta.capabilities.length > 200 || meta.capabilities.some(c => typeof c !== 'string'))) fail('INVALID_BRIDGE', 'Invalid capability list.');
+    const bridge = { bridgeId: meta.bridgeId, profileId: meta.profileId, epoch: meta.epoch, extensionVersion: meta.extensionVersion || '0.1.x', metadataVersion: meta.metadataVersion === 2 ? 2 : 1, capabilities: new Set(meta.capabilities || LEGACY_OPERATIONS), dispatch, connection, windows: [], inventoryAt: null };
     this.bridges.set(meta.bridgeId, bridge);
     return bridge;
   }
@@ -53,7 +55,7 @@ export class Router {
     if (!Array.isArray(meta.windows) || meta.windows.length > 1000) fail('INVALID_INVENTORY', 'Expected bounded window inventory.');
     const windows = meta.windows.map(w => {
       if (!Number.isInteger(w.windowId) || !Array.isArray(w.tabs) || w.tabs.length > 10000 || w.tabs.some(t => !Number.isInteger(t.tabId))) fail('INVALID_INVENTORY', 'Invalid window or tab metadata.');
-      return { windowId: w.windowId, tabs: w.tabs.map(t => ({ tabId: t.tabId, url: t.url, title: t.title, active: !!t.active })) };
+      return { windowId: w.windowId, tabs: w.tabs.map(t => ({ tabId: t.tabId, url: t.url, title: t.title, active: !!t.active, ...(Number.isInteger(t.openerTabId) ? { openerTabId: t.openerTabId } : {}) })) };
     });
     if (new Set(windows.map(w => w.windowId)).size !== windows.length) fail('INVALID_INVENTORY', 'Window IDs must be unique.');
     const tabIds = windows.flatMap(w => w.tabs.map(t => t.tabId));
@@ -82,7 +84,7 @@ export class Router {
     return mapping;
   }
   async doctor() {
-    return { version: 1, windows: await this.discover(), editors: [...this.editors.values()], bridges: [...this.bridges.values()].map(b => ({ bridgeId: b.bridgeId, profileId: b.profileId, epoch: b.epoch, inventoryAt: b.inventoryAt, windows: b.windows })), mappings: [...this.mappings.values()], sessions: this.listSessions() };
+    return { version: 1, windows: await this.discover(), editors: [...this.editors.values()], bridges: [...this.bridges.values()].map(b => ({ bridgeId: b.bridgeId, profileId: b.profileId, epoch: b.epoch, extensionVersion: b.extensionVersion, metadataVersion: b.metadataVersion, capabilities: [...b.capabilities], inventoryAt: b.inventoryAt, windows: b.windows })), mappings: [...this.mappings.values()], sessions: this.listSessions() };
   }
   workspaceKey(workspace) { return /^[a-zA-Z]:[\\/]/.test(workspace) ? path.win32.normalize(workspace).replace(/\\+$/, '').toLowerCase() : workspace; }
   async registerEditor(params) {
@@ -107,11 +109,11 @@ export class Router {
     });
     if (mappings.length !== 1) fail(mappings.length ? 'PAIR_AMBIGUOUS' : 'PAIR_MISSING', 'No unique registered Edge window shares this editor desktop. Load the extension and pair its registration page; select profileId/windowId if necessary.', { candidates: mappings.map(m => ({ profileId: m.profileId, windowId: m.windowId, hwnd: m.hwnd })) });
     const mapping = mappings[0];
-    const session = { sessionId: randomUUID(), workspace: params.workspace, label: params.label || path.win32.basename(params.workspace), editorHwnd: String(editor.hwnd), editorIdentity: identity(editor), desktopId: editor.desktopId, profileId: mapping.profileId, windowId: mapping.windowId, bridgeId: mapping.bridgeId, epoch: mapping.epoch, edgeIdentity: mapping.identity, generation: randomUUID(), pages: new Map(), currentPageId: null };
+    const session = { sessionId: randomUUID(), workspace: params.workspace, label: params.label || path.win32.basename(params.workspace), editorHwnd: String(editor.hwnd), editorIdentity: identity(editor), desktopId: editor.desktopId, profileId: mapping.profileId, windowId: mapping.windowId, bridgeId: mapping.bridgeId, epoch: mapping.epoch, edgeIdentity: mapping.identity, generation: randomUUID(), pages: new Map(), downloads: new Map(), currentPageId: null };
     this.sessions.set(session.sessionId, session);
     return this.publicSession(session);
   }
-  publicSession(session) { const { pages, editorIdentity, edgeIdentity, ...publicFields } = session; return { ...publicFields, pageCount: pages.size }; }
+  publicSession(session) { const { pages, downloads, editorIdentity, edgeIdentity, ...publicFields } = session; return { ...publicFields, pageCount: pages.size, downloadCount: downloads.size }; }
   listSessions() { return [...this.sessions.values()].map(s => this.publicSession(s)); }
   session(id) { const s = this.sessions.get(id); if (!s) fail('SESSION_MISSING', 'Unknown session handle.'); return s; }
   async verify(session) {
@@ -128,7 +130,7 @@ export class Router {
   }
   async dispatch(session, operation, args) {
     const bridge = await this.verify(session);
-    if (!PAGE_OPERATIONS.has(operation)) fail('UNKNOWN_OPERATION', `Unsupported operation: ${operation}`);
+    if (!bridge.capabilities.has(operation)) fail('EXTENSION_RELOAD_REQUIRED', `Connected extension does not advertise ${operation}. Reload the updated unpacked extension before using this capability.`);
     const result = await bridge.dispatch(session.windowId, operation, args);
     try { await this.verify(session); } catch (error) {
       fail('ROUTE_CHANGED_DURING_OPERATION', 'Route changed while an operation was in flight. Its effect may have occurred; do not blindly repeat it.', { cause: error.code, result });
@@ -211,22 +213,60 @@ export class Router {
         session.pages.set(page.pageId, page); session.currentPageId = page.pageId; this.leases.set(this.leaseKey(session, page.tabId), session.sessionId);
         return this.publicPage(session, page);
       }
+      if (method === 'page.new_tab') {
+        if ((await this.verify(session)).metadataVersion < 2) fail('EXTENSION_RELOAD_REQUIRED', 'Popup ownership requires updated opener metadata. Reload the updated unpacked extension.');
+        const source = this.page(session, params.pageId);
+        const tabs = await this.tabs(session);
+        if (!tabs.some(t => t.tabId === source.tabId && t.windowId === session.windowId)) fail('PAGE_MOVED_OR_CLOSED', 'Source page is not in its routed window.');
+        const candidates = tabs.filter(t => t.windowId === session.windowId && t.openerTabId === source.tabId && !this.leases.has(this.leaseKey(session, t.tabId)) && (params.tabId === undefined || params.tabId === t.tabId));
+        if (candidates.length !== 1) fail(candidates.length ? 'NEW_TAB_AMBIGUOUS' : 'NEW_TAB_MISSING', 'No unique unleased popup has this owned source page as its opener. Tabs in other windows are never adopted.', { candidates: candidates.map(t => ({ tabId: t.tabId, url: t.url, title: t.title })) });
+        const tab = candidates[0];
+        if (tab.url !== 'about:blank') validateUrl(tab.url);
+        const page = { pageId: randomUUID(), tabId: tab.tabId, url: tab.url, title: tab.title || '', pinned: false, borrowed: !!source.borrowed, openerPageId: source.pageId };
+        session.pages.set(page.pageId, page); session.currentPageId = page.pageId; this.leases.set(this.leaseKey(session, page.tabId), session.sessionId);
+        return this.publicPage(session, page);
+      }
       const operation = method.startsWith('page.') ? method.slice(5) : '';
-      if (!PAGE_OPERATIONS.has(operation) && operation !== 'pin') fail('UNKNOWN_METHOD', `Unknown method: ${method}`);
+      if (!PAGE_OPERATIONS.has(operation) && !['pin', 'switch'].includes(operation)) fail('UNKNOWN_METHOD', `Unknown method: ${method}`);
       const page = this.page(session, params.pageId);
       const tab = (await this.tabs(session)).find(t => t.tabId === page.tabId);
       if (!tab || tab.windowId !== session.windowId) fail('PAGE_MOVED_OR_CLOSED', 'Page is no longer present in its routed window. It will not be moved or replaced.');
       page.url = tab.url || page.url; page.title = tab.title || '';
       if (operation === 'pin') { page.pinned = params.pinned !== false; return this.publicPage(session, page); }
+      if (operation === 'switch') {
+        if (params.activate === true) await this.queued(`window:${session.bridgeId}:${session.windowId}`, () => this.dispatch(session, 'activate', { tabId: page.tabId, authorization: { sessionId: session.sessionId, pageId: page.pageId, tabId: page.tabId } }));
+        session.currentPageId = page.pageId;
+        return { page: this.publicPage(session, page), activeTabRequested: params.activate === true };
+      }
       if (operation === 'close' && page.borrowed) { this.forgetPage(session, page); return { released: true, borrowed: true, tabId: page.tabId }; }
       const { sessionId, pageId, ...args } = params;
       const authorization = { sessionId: session.sessionId, pageId: page.pageId, tabId: page.tabId, borrowed: page.borrowed };
+      if (['upload_file', 'drop_file'].includes(operation)) { args.files = await validateUploadFiles(params.files, session.workspace); authorization.uploadValidated = true; }
+      if (operation === 'navigate') args.url = validateUrl(params.url);
+      if (operation === 'download') { args.url = validateUrl(params.url); if (!/^https?:/.test(args.url)) fail('URL_NOT_ALLOWED', 'Downloads accept only HTTP(S) URLs.'); args.filename = validateDownloadFilename(params.filename); }
+      if (operation === 'download_status') {
+        const record = session.downloads.get(params.downloadId);
+        if (!record) fail('DOWNLOAD_NOT_OWNED', 'Unknown session-owned download handle.');
+        args.downloadId = record.browserDownloadId;
+      }
       const perform = async () => {
         if (params.activate === true && operation !== 'activate') await this.dispatch(session, 'activate', { tabId: page.tabId, authorization });
         return this.dispatch(session, operation, { ...args, tabId: page.tabId, authorization });
       };
-      const result = operation === 'activate' || params.activate === true ? await this.queued(`window:${session.bridgeId}:${session.windowId}`, perform) : await perform();
+      const result = operation === 'activate' || ACTIVE_INPUT_OPERATIONS.has(operation) || params.activate === true || (operation === 'scroll' && (params.deltaY !== undefined || params.deltaX !== undefined)) ? await this.queued(`window:${session.bridgeId}:${session.windowId}`, perform) : await perform();
       if (operation === 'close') this.forgetPage(session, page);
+      if (operation === 'download') {
+        if (!Number.isInteger(result?.downloadId)) fail('INVALID_BRIDGE_RESULT', 'Extension did not return a download identifier.');
+        if ([...this.sessions.values()].some(s => s.bridgeId === session.bridgeId && [...s.downloads.values()].some(d => d.browserDownloadId === result.downloadId))) fail('DOWNLOAD_COLLISION', 'Extension returned a download already owned by a session.');
+        const record = { downloadId: randomUUID(), browserDownloadId: result.downloadId, pageId: page.pageId, url: args.url };
+        session.downloads.set(record.downloadId, record);
+        return { page: this.publicPage(session, page), result: { ...result, downloadId: record.downloadId } };
+      }
+      if (['download_status', 'downloads'].includes(operation)) {
+        if (!Array.isArray(result?.downloads)) fail('INVALID_BRIDGE_RESULT', 'Extension did not return download metadata.');
+        const owned = new Map([...session.downloads.values()].map(d => [d.browserDownloadId, d]));
+        return { page: this.publicPage(session, page), result: { downloads: result.downloads.filter(d => owned.has(d.downloadId)).map(d => ({ ...d, downloadId: owned.get(d.downloadId).downloadId })) } };
+      }
       return { page: this.publicPage(session, page), result };
     });
   }

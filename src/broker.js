@@ -16,7 +16,7 @@ export async function startBroker(options = {}) {
     const chunks = new Map();
     function dispatch(windowId, operation, args) {
       const id = randomUUID();
-      const command = { version: 1, kind: 'command', id, windowId, operation, args };
+      const command = { version: 1, kind: 'command', id, windowId, operation, args, deadline: Date.now() + router.commandTimeout };
       if (Buffer.byteLength(JSON.stringify(command)) > 1024 * 1024 - 4096) return Promise.reject(new BrowserError('MESSAGE_TOO_LARGE', 'Control command exceeds the native messaging limit. No operation was dispatched.'));
       return new Promise((resolve, reject) => {
         const timer = setTimeout(() => { pending.delete(id); chunks.delete(id); reject(new BrowserError('EXTENSION_TIMEOUT', `${operation} timed out; its effect may have occurred. Do not automatically repeat it.`)); }, router.commandTimeout);

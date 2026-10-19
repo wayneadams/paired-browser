@@ -1,0 +1,3 @@
+export const LEGACY_OPERATIONS = new Set(['open', 'tabs', 'close', 'snapshot', 'evaluate', 'click', 'fill', 'select', 'screenshot', 'console', 'network', 'dialog', 'activate']);
+export const PAGE_OPERATIONS = new Set([...LEGACY_OPERATIONS, 'press_key', 'pointer_click', 'type_text', 'hover', 'double_click', 'right_click', 'scroll', 'drag', 'drop_data', 'set_date', 'set_combobox', 'select_option', 'check', 'navigate', 'back', 'reload', 'frames', 'frame_evaluate', 'wait', 'wait_network', 'extract_list', 'upload_file', 'drop_file', 'download', 'downloads', 'download_status']);
+export const ACTIVE_INPUT_OPERATIONS = new Set(['press_key', 'pointer_click', 'type_text', 'hover', 'double_click', 'right_click', 'drag', 'drop_file']);

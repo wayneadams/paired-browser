@@ -2,17 +2,24 @@
 
 Local Windows tooling that routes agent browser work to the real Edge window on the calling VS Code window's virtual desktop.
 
+This repository contains the implemented native helper, broker, extension, CLI, and MCP server. Version 0.1 was installed and exercised in real Edge; version 0.2 adds richer interaction, forms, files, and navigation. Newly added capabilities need an updated broker and an unpacked-extension reload before live use. Tests distinguish real native/pipe/MCP execution from mocked browser APIs.
+
 ## Included
 
 - **Native C# helper:** enumerates Code/Edge top-level HWNDs, desktop GUIDs, PID/start-time identity, cloak state, and DPI-aware bounds. Reads without focusing, moving, or resizing windows. Bridges Edge native-message frames to the local broker.
-- **MV3 Edge extension:** explicit-window tab creation, direct native registration pages, DOM input, screenshots, console/network metadata, dialogs, and chunked results.
+- **MV3 Edge extension:** explicit-window tab creation, direct native registration pages, DOM/CDP input, specialized forms, file assignment/chooser interception, scoped downloads, navigation, frames, state/network waits, virtualized lists, screenshots, console/network metadata, and chunked results.
 - **Shared Node broker:** authenticated Windows named pipe, explicit profile/window registration, fail-closed routing, session/page handles, exclusive tab leases, pinned deliverables, borrowed-tab protection, and mutation queues.
 - **CLI and MCP adapters:** use the same broker and session rules.
+- **Optional VS Code UI companion:** user-command editor registration and workspace environment for subsequent integrated terminals. It does not guess the foreground window during agent tool calls.
 - **Tests:** deterministic routing/ownership/lifecycle regressions, extension API mocks, real named-pipe RPC, real native-host processes, and an actual MCP SDK stdio client.
+
+The browser engine is a new extension rather than a wholesale Agent360 fork. Its MIT source was inspected while implementing related capabilities; no source was copied. The 44-tool interface covers the requested interaction, form, file, and navigation groups but does **not** claim complete Agent360 or Playwright parity. Human-assistance, cookies/storage helpers, provider-token extraction, and Agent360 diagnostics are separate future work. See `THIRD_PARTY_NOTICES`.
 
 ## Requirements and build
 
-Windows 10/11 or compatible Windows Server desktop, Edge, Node 22+, and the .NET 9 SDK/runtime. The native project has no NuGet dependencies. The repository uses plain ES modules.
+Windows 10/11 or compatible Windows Server desktop, Edge, Node 22+, and the .NET 9 SDK/runtime. The native project has no NuGet dependencies. The repository uses plain ES modules to avoid an extra compile/deployment layer.
+
+From this repository:
 
 ```powershell
 npm ci
@@ -22,29 +29,68 @@ npm test
 & ".\native\bin\Release\net9.0-windows\PairedBrowser.Native.exe" self-test
 ```
 
-Native integration tests skip on non-Windows or without a built executable. Build first to run the complete suite. Nothing in dependency installation, the build, or the tests registers a native host or changes global MCP settings. The native host must be registered separately before loading the unpacked `extension` directory in Edge.
+Native integration tests skip on non-Windows or without a built executable. Build first to run the complete suite. The normal native build is runtime-dependent; use a supported SDK to retarget or publish self-contained before moving to a machine without .NET 9.
 
-## Explicit native host installation
-
-Run `powershell -ExecutionPolicy Bypass -File .\scripts\install.ps1` to install dependencies, build the native helper, and register its user-level Edge native host. Then use Edge's **Load unpacked** on the `extension` directory.
-
-The manifest's stable public key determines the extension ID automatically. No copying of extension metadata is required. The installer does not load the extension, start a broker, or edit global MCP configuration.
-
-For separate generation or registration, run `.\scripts\setup-host.ps1` or `.\scripts\setup-host.ps1 -Register`. Generation writes only `artifacts/native-host.json`; registration uses only the current user's Edge native-host entry. `.\scripts\setup-host.ps1 -Unregister` removes that entry. Stop the broker and remove the unpacked extension separately when uninstalling.
-
-## CLI workflow
-
-Start the broker in a terminal that stays running:
+Safe native discovery:
 
 ```powershell
-node .\src\cli.js broker
+& ".\native\bin\Release\net9.0-windows\PairedBrowser.Native.exe" discover
 ```
 
-It writes `%LOCALAPPDATA%\paired-browser\broker.json` containing the pipe name and a random local authentication token. Its file ACL is restricted to the current Windows user. The pipe is not a TCP endpoint.
+## Installation: explicit, reversible steps
+
+Nothing in `npm install`, the build, or the tests registers a host or changes global MCP settings.
+
+For a single installation command, run `powershell -ExecutionPolicy Bypass -File .\scripts\install.ps1`, then use Edge's **Load unpacked** on the `extension` directory. The installer installs dependencies, builds the helper, and registers its user-level native host. It derives the extension ID automatically from the public key in the extension manifest. It does not load extensions, start a background broker, or edit MCP configuration. The detailed steps below also work when you have already built the repository.
+
+1. Start the broker in a terminal that stays running:
+
+   ```powershell
+   node .\src\cli.js broker
+   ```
+
+   It writes `%LOCALAPPDATA%\paired-browser\broker.json` containing the pipe name and a random local authentication token. Its file ACL is restricted to the current Windows user. The pipe is not a TCP endpoint. A second broker cannot replace the live broker's token because persistence happens only after successfully binding the pipe.
+
+2. Register the native host; no extension ID or Edge metadata needs to be supplied:
+
+    ```powershell
+    .\scripts\setup-host.ps1 -Register
+   ```
+
+   The script derives the unpacked extension's stable ID from `extension/manifest.json` and fills `allowed_origins` automatically. Without `-Register`, it only generates `artifacts/native-host.json`; it does not change the registry. With `-Register`, it creates only the user-level Edge host entry for `com.wayneadams.paired_browser`.
+
+3. In your intended Edge profile, open `edge://extensions`, enable Developer mode, and **Load unpacked** using this repo's `extension` directory. You do not need to inspect or copy its ID. The manifest's public `key` keeps the ID stable when the directory moves or the extension is reloaded; keep that key unchanged.
+
+4. Reload the unpacked extension. It attempts one inactive owned pairing page per normal window. If an inactive tab has no attached native HWND, that page remains with instructions. **Activate that pairing page and select Retry.** It closes only after successful native mapping. Your existing tabs are not adopted, closed, or focused by pairing.
+
+5. Inspect registration:
+
+   ```powershell
+   node .\src\cli.js doctor
+   ```
+
+   Confirm the intended Code and Edge windows have the same nonzero desktop GUID, and that the Edge HWND has an extension `windowId` mapping under the intended `profileId`. Multiple candidates fail with `PAIR_AMBIGUOUS`; they never pick the last focused window.
+
+Uninstall the host registration:
+
+```powershell
+.\scripts\setup-host.ps1 -Unregister
+```
+
+Then remove the unpacked extension in Edge and stop the broker. The script does not touch other extensions, user tabs, or global agent settings. `artifacts/native-host.json` and the user-local token file may be removed separately once nothing uses them.
+
+### Updating an existing installation to 0.2
+
+The stable extension key and native host name are unchanged; no new ID copying or native-host registration is needed. Reload **Paired Browser Bridge** in `edge://extensions` and approve its new Downloads permission if Edge asks. Restart the broker only after checking that no agent operation is in flight, then reconnect Kilo's `paired-browser` MCP (or start a new Kilo session). Broker/extension reconnects invalidate old session/page handles without closing user tabs. Start new sessions rather than silently adopting old handles.
+
+`doctor` now reports the extension version and advertised operations. A broker connected to an old extension returns `EXTENSION_RELOAD_REQUIRED` before issuing a new operation. Reload is explicit: this repository does not force it while another agent or user may be working.
+
+## CLI workflow
 
 ```powershell
 $session = node .\src\cli.js session start --workspace "C:\Users\Administrator\workspace" | ConvertFrom-Json
 $env:PAIRED_BROWSER_SESSION = $session.sessionId
+
 node .\src\cli.js open https://example.com
 node .\src\cli.js snapshot
 node .\src\cli.js evaluate "document.title"
@@ -52,32 +98,111 @@ node .\src\cli.js pin
 node .\src\cli.js session end
 ```
 
-Every `open` creates a new session-owned tab. It does not replace the user's current page. `--foreground` activates the tab within its window, not the OS window or desktop. Use `--editor-hwnd` when folder-title inference is ambiguous, and `--profile` / `--window` to disambiguate eligible Edge mappings. `doctor` supplies current identities; do not hard-code old HWNDs.
+Every `open` creates a new session-owned tab. It does not replace the user's current page. `--foreground` means **activate the tab within its window**, not focus Edge or switch desktops. Reading and synthetic DOM operations normally use inactive tabs.
 
-Screenshot files are written only when explicitly requested with `--output`, never overwritten. Otherwise screenshots are returned as base64 JSON. Borrowing a user tab is explicit: `adopt <tabId>`. A borrowed tab has an exclusive lease; `close` releases it without closing it. `pin` preserves owned deliverables on normal session end. `session end --no-cleanup` releases broker handles without closing any tab.
+Use `--editor-hwnd` when folder-title inference is ambiguous. `--profile` and `--window` disambiguate multiple eligible Edge windows on one desktop. `doctor` supplies the live IDs; do not hard-code yesterday's HWND.
+
+```powershell
+node .\src\cli.js session start --workspace "C:\Users\Administrator\workspace" --editor-hwnd $EditorHwnd --profile $ProfileId --window $WindowId
+node .\src\cli.js click "button[type=submit]" --session $SessionId
+node .\src\cli.js fill "input[name=email]" "person@example.com" --session $SessionId
+node .\src\cli.js screenshot --session $SessionId --output ".\capture.png"
+```
+
+Screenshot files are written only when explicitly requested with `--output`, never overwritten. Otherwise screenshots are returned as base64 JSON. Borrowing a user tab is explicit: `adopt <tabId>`. A borrowed tab has an exclusive lease; `close` releases it without closing it. `pin` preserves owned deliverables on normal session end. `session end --no-cleanup` releases broker handles without closing any tab, useful after a stale/disconnected route.
+
+`node src/cli.js --help` lists commands. `rpc <method> --json <object>` exposes the protocol for local tooling; it is not an unauthenticated endpoint.
+
+Examples of the expanded CLI:
+
+```powershell
+node .\src\cli.js click "button[type=submit]" --mode cdp --activate
+node .\src\cli.js type "input[name=title]" "Original title" --clear --activate
+node .\src\cli.js press-key Enter --activate
+node .\src\cli.js hover ".menu-trigger" --activate
+node .\src\cli.js double-click ".calendar-event" --activate
+node .\src\cli.js scroll --selector "#below-the-fold"
+node .\src\cli.js scroll --y 600
+node .\src\cli.js set-date "input[type=date]" 2028-02-29
+node .\src\cli.js combobox "input[role=combobox]" Danish English
+node .\src\cli.js navigate https://example.com/next
+node .\src\cli.js wait --text "Saved" --timeout 10000
+node .\src\cli.js wait "#loading" --hidden
+node .\src\cli.js frames
+node .\src\cli.js extract-list "[role=listitem]" --max-rows 1000
+node .\src\cli.js upload "C:\Users\Administrator\workspace\paired-browser\package.json"
+node .\src\cli.js download https://example.com/report.pdf --filename "reports/report.pdf"
+```
+
+These assume `PAIRED_BROWSER_SESSION` is set as above. CDP input defaults to rejecting inactive tabs. `--activate` explicitly activates only the owned tab within its paired window, not the OS window/desktop. Successful event dispatch is not proof that a site handled the event; inspect the resulting page before repeating a mutation.
 
 ## MCP configuration
 
-`config/kilo.example.json` is an example. Merge it into the applicable Kilo configuration explicitly; no command edits it automatically. The broker must already be running. Set `PAIRED_BROWSER_WORKSPACE` per host workspace and use `PAIRED_BROWSER_EDITOR_HWND` for duplicate editor instances. Optional profile/window values disambiguate Edge candidates.
+`config/kilo.example.json` is an example for this machine. Copy/merge the entry into the applicable Kilo config only when ready; no setup command edits it automatically. The broker must already be running. Existing Agent360 and `kilo-playwright` configuration is unchanged.
 
-The 17 tools cover status, session lifecycle, owned pages, explicit adoption, snapshot/evaluation, synthetic click/fill/select, screenshots, console/network, dialogs, pinning, and activation. Concurrent first calls share adapter session creation. Stdio disconnection does not close deliverable tabs; session end is explicit.
+The MCP adapter derives the host workspace from `PAIRED_BROWSER_WORKSPACE`, not an arbitrary worktree directory. Set that value per host workspace. For duplicate editor instances, also set `PAIRED_BROWSER_EDITOR_HWND`, or register the instance through the companion. Optional `PAIRED_BROWSER_PROFILE_ID` and `PAIRED_BROWSER_WINDOW_ID` disambiguate Edge candidates. Do not configure one fixed workspace globally and expect it to represent every VS Code window.
 
-## Routing and safety
+Available tools (44):
 
-Pairing verifies editor/Edge HWND, PID, process start time, nonzero desktop GUID, profile identity, bridge epoch, explicit browser window ID, and opaque session/page handles. Cloaked windows remain eligible. There is no current/last-focused-window fallback.
+- **Routing/lifecycle:** `browser_status`, `browser_session`, `browser_open`, `browser_tabs`, `browser_adopt`, `browser_close`, `browser_pin`, `browser_activate`, `browser_get_new_tab`, `browser_switch_tab`.
+- **Reading/debugging:** `browser_snapshot`, `browser_evaluate`, `browser_screenshot`, `browser_console`, `browser_network`, `browser_dialog`.
+- **Interaction:** `browser_click`, `browser_fill`, `browser_select`, `browser_type`, `browser_press_key`, `browser_hover`, `browser_double_click`, `browser_right_click`, `browser_scroll`, `browser_drag`, `browser_drop_data`.
+- **Forms:** `browser_set_date`, `browser_set_combobox`, `browser_select_option`, `browser_check`.
+- **Navigation:** `browser_navigate`, `browser_back`, `browser_reload`, `browser_list_frames`, `browser_select_frame`, `browser_wait`, `browser_wait_for_network`, `browser_extract_list`.
+- **Files:** `browser_upload_file`, `browser_drop_file`, `browser_download`, `browser_downloads`, `browser_download_status`.
 
-Routes are checked before and after dispatch. Session operations serialize; activation-sensitive operations serialize per window. Missing, ambiguous, moved, or stale identities fail closed. No mutating operation is automatically retried after timeout or disconnect. Borrowed user tabs and pinned deliverables are protected during cleanup.
-
-Native registration uses an owned inactive pairing page in each normal window. If it has no attached native view, activate that pairing page and select Retry. It closes only after successful mapping; existing user tabs are not adopted or closed by pairing.
-
-DOM input is synthetic. Snapshots are DOM approximations, not complete Playwright accessibility trees. Console/network observations begin at debugger attachment and are bounded metadata. Screenshots do not resize, restore, or focus windows as a fallback. A timeout can leave an action already performed; inspect its result rather than blindly repeating it.
-
-Token authentication protects the local control endpoint from unauthenticated clients. Same-user processes holding the token are trusted. This is not a sandbox against malicious software running as your Windows account.
+The first page operation creates one adapter session. Concurrent first calls share that creation. Stdio disconnection does not close deliverable tabs. Use `browser_session` with `action: "end"` to end explicitly. Restarting the broker invalidates all old handles and never adopts another agent's orphan tabs.
 
 ## Optional VS Code companion
 
-`companion/` is a local UI extension. Run **Paired Browser: Register This Editor Window** from the focused editor. It uses native `foreground-editor` discovery, verifies stable Code focus, registers the workspace and a random editor-instance ID, and supplies `PAIRED_BROWSER_WORKSPACE` / `PAIRED_BROWSER_EDITOR_HWND` to newly created integrated terminals.
+`companion/` is a separate local UI extension. For development, launch it using VS Code's extension-development mode, or package/install it yourself. It has not been installed by this work.
 
-It does not change window titles or guess the foreground editor during agent tool calls. Broker registrations are memory-only; register again after a broker restart. Duplicate editor instances still require explicit instance context. The companion is optional and is not installed automatically.
+Run **Paired Browser: Register This Editor Window** from the focused editor. It uses a safe native `foreground-editor` read, verifies stable focus across capture, registers the workspace path and a random live instance ID, and sets `PAIRED_BROWSER_WORKSPACE` / `PAIRED_BROWSER_EDITOR_HWND` for newly created integrated terminals. It does not change `window.title` or use unstable proposed VS Code APIs.
 
-Protocol details are in `PROTOCOL.md`.
+The default repository path is the current user's `workspace\paired-browser`; change `paired-browser.repositoryPath` when moving the repo. `paired-browser.nodePath` chooses the local Node executable. Multi-root workspaces use the saved workspace-file path. Broker registrations are memory-only; rerun the command after broker restart. Different editor instances of the same workspace still require an explicit editor handle when the caller cannot carry window-instance context. Remote/worktree session-context propagation must be configured explicitly; arbitrary CWD inference is not a guarantee.
+
+## Routing and safety rules
+
+- Identity: editor HWND + PID + process start time, current desktop GUID, profile identity, fresh bridge epoch, Edge HWND identity, explicit browser `windowId`, and opaque session/page handles.
+- Empty/nil GUIDs, helper windows, failed COM lookup, and unreadable process start time are not eligible. Cloaked windows remain eligible.
+- No global current/last-focused window fallback. Live-tab operations do not launch browser windows/profiles, switch desktops, restore, move, or resize windows.
+- Before and after dispatch, verify native route identity. The extension verifies the tab's actual containing window before and after tab actions. An in-flight user drag cannot be frozen; errors report that the effect may have occurred.
+- Duplicate window/tab inventory IDs and already-leased newly-created tab IDs are rejected. Mapping invalidation during native discovery prevents dispatch.
+- Session operations serialize; activation-sensitive operations serialize per window. Borrowed/owned pages have exclusive leases. No blind retries of mutations after timeout or disconnect.
+- New-tab claiming requires unique same-window opener provenance; it never adopts by recency. A popup of a borrowed user page stays borrowed and is protected from cleanup.
+- Uploads require absolute regular files under the real workspace folder roots. Saved `.code-workspace` JSONC files are resolved from their declared `folders`, never their entire parent directory. Symlink/junction escapes, hardlinks, missing files, and directories are rejected. Same-user filesystem changes cannot be frozen between validation and browser assignment.
+- Download tools track only explicitly initiated session-owned downloads and use opaque handles. They do not enumerate global download history, cancel user downloads, delete files, or change browser download preferences. Safe filenames are relative to Edge's Downloads directory.
+- Form and list workflows have shared deadlines and stop issuing subsequent mutations after expiry. Timeouts cannot retract a command already in flight. Input cleanup may refuse to send a release after a tab moves or becomes inactive; the result is uncertainty, not an excuse to replay the press.
+- All chained commands share a broker-supplied deadline. The extension also queues same-tab commands, rejects stale/disconnected native channels, and stops subsequent input after expiry, even if a broker caller has already timed out. Cleanup of this tool's object/interception state is not a repeated user action.
+- A missing or ambiguous pair returns a diagnostic error. Session handles survive only for the broker lifetime. User tabs and pinned deliverables survive client disconnection.
+- Diagnostic `doctor` exposes this local user's native windows and extension inventory. It is intentionally broader than a session-owned tab listing.
+
+Local token authentication protects the control endpoint from unauthenticated pipe clients. Native-messaging manifests restrict which extension may launch the host. Same-user processes holding the token are trusted; this is not a sandbox against malicious software running as your Windows account. Scripts executed through `evaluate` are powerful page code and can trigger site popups/navigation; they are not a mechanism for bypassing routing or ownership.
+
+## Known limits and live acceptance gate
+
+**Verified automatically:** native discovery on this machine, C# framing/authentication/duplex tests, Node routing/ownership/concurrency tests, 44-tool MCP SDK discovery and scoped commands, CLI subprocess output, chunked screenshot transport, serialized frame/form/input/file DOM helpers, filesystem boundary checks, chooser guards, shared-deadline regressions, and extension behavior against mocked Chrome/CDP APIs.
+
+**Previously verified in live Edge (0.1):** automatic mapping of four existing Edge windows, scoped MCP open/read/evaluate, synthetic form fill/select/click on an owned test page, a real PNG capture from a hidden tab, and cleanup leaving existing tabs/window geometry unchanged. A foreground-window change was observed during that run; its cause was not isolated, so complete focus neutrality is not claimed.
+
+**Not yet verified in live Edge (0.2):** newly added CDP input, chooser/file assignment, Downloads permission, advanced forms, frame targeting, waits, virtualized extraction, and popup claiming. Reload/permission approval and targeted live tests remain explicit gates. Automated mocks are not presented as live-site success.
+
+The browser API primitives and Edge parent-window argument are documented, but an inactive extension tab may have no attached native view. The explicit active pairing page is the built-in fallback, not a claim that invisible registration always works.
+
+Snapshots are DOM approximations, not full Playwright accessibility snapshots. Explicit CDP frame IDs enable DOM/evaluation targeting; selectors do not automatically traverse frames or shadow roots. Out-of-process iframe target sessions are not implemented: frame listing preserves available metadata, and unsupported frame execution returns a clear error. Coordinate CDP input and chooser clicks support the top frame only. Native/masked date inputs are supported, but custom calendar-picker navigation and `datetime-local` are not. Custom comboboxes require scoped ARIA options/readable selection evidence; arbitrary component structures are not guessed.
+
+DOM click/fill/select/form/drop actions are disclosed synthetic events. CDP click/key/type/hover/drag indicate browser-protocol input, not an OS-focus or user-activation guarantee. Native Edge menus, OS file-picker automation, and reliable hidden-tab trusted input are not supplied. File drops use a discovered input or explicitly intercepted page chooser; they do not read files into synthetic `File` objects or upload directories. CDP attachment can display Edge's debugging warning and conflict with DevTools. Console/network history begins at attachment and is bounded metadata only. Screenshots remain viewport PNGs and fail with `CAPTURE_UNAVAILABLE` instead of secretly focusing/restoring Edge. File URLs require Edge file-access permission. Pinned-to-all-desktops windows are unsupported for strict pairing.
+
+Virtualized list extraction reports measured boundary stability, caps, and deadlines. It cannot guarantee a site will not load more rows later; rows without stable keys are deduplicated by text and may merge identical entries. Download tracking covers explicit `browser_download` calls, not arbitrary site-triggered downloads attributed by global recency.
+
+Suggested manual acceptance:
+
+1. Pair two workspaces on different desktops while a third Edge window is last focused.
+2. Run opens and snapshots through both CLI and MCP; all new tabs must remain in their paired windows. Existing third-window tabs must remain unchanged.
+3. Pair duplicate titles/bounds; verify the native parent handle, not title guessing, selects each window.
+4. Move a paired editor/Edge window or owned tab; old sessions must fail closed without moving it back.
+5. Reload the extension, restart the broker/Edge, and verify stale sessions cannot reuse another session's tabs.
+6. Borrow a user tab, pin a deliverable, end the session, and verify neither is closed.
+7. Check active-tab, focus, snapped bounds, and hidden screenshot behavior separately. No fully invisible input guarantee is made.
+
+Protocol details are in `PROTOCOL.md`. Upstream research: [Edge native messaging](https://learn.microsoft.com/en-us/microsoft-edge/extensions/developer-guide/native-messaging), [Windows virtual desktop manager](https://learn.microsoft.com/en-us/windows/win32/api/shobjidl_core/nn-shobjidl_core-ivirtualdesktopmanager), [extension windows](https://developer.chrome.com/docs/extensions/reference/api/windows), and [debugger API](https://developer.chrome.com/docs/extensions/reference/api/debugger).

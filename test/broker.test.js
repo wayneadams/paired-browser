@@ -13,6 +13,7 @@ import { attachJsonLines, sendJson, rpc } from '../src/transport.js';
 import { Client } from '@modelcontextprotocol/sdk/client/index.js';
 import { StdioClientTransport } from '@modelcontextprotocol/sdk/client/stdio.js';
 import { win } from './fixtures.js';
+import { PAGE_OPERATIONS } from '../src/capabilities.js';
 const origin = `chrome-extension://${'a'.repeat(32)}/`;
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 async function setup(t) {
@@ -23,8 +24,8 @@ async function setup(t) {
   t.after(async () => { await broker.close(); if (process.platform !== 'win32') await fs.unlink(state.pipe).catch(() => {}); });
   return { state, router, broker };
 }
-async function bridge(t, state, { chunked = false } = {}) {
-  const meta = { version: 1, bridgeId: randomUUID(), profileId: randomUUID(), epoch: randomUUID(), auth: state.token, native: { origin, parentWindow: '0' } };
+async function bridge(t, state, { chunked = false, expanded = false } = {}) {
+  const meta = { version: 1, bridgeId: randomUUID(), profileId: randomUUID(), epoch: randomUUID(), auth: state.token, native: { origin, parentWindow: '0' }, ...(expanded ? { capabilities: [...PAGE_OPERATIONS], metadataVersion: 2, extensionVersion: '0.2.0' } : {}) };
   const socket = net.createConnection(state.pipe);
   const waiters = [];
   let tabs = [{ tabId: 10, windowId: 20, url: 'https://example.com', title: 'Pairing page' }];
@@ -84,7 +85,6 @@ test('MCP SDK client discovers tools and concurrently opens pages in one adapter
   t.after(() => client.close());
   await client.connect(transport);
   const tools = await client.listTools();
-  assert.equal(tools.tools.length, 17);
   assert.ok(tools.tools.some(t => t.name === 'browser_open'));
   const result = await Promise.all([client.callTool({ name: 'browser_open', arguments: { url: 'https://example.com/a' } }), client.callTool({ name: 'browser_open', arguments: { url: 'https://example.com/b' } })]);
   assert.ok(result.every(r => !r.isError));
@@ -100,4 +100,24 @@ test('CLI subprocess doctor returns structured broker state', async t => {
   const code = await new Promise(resolve => child.on('exit', resolve));
   assert.equal(code, 0, errors);
   assert.equal(JSON.parse(output).windows.length, 2);
+});
+test('expanded MCP registers 44 tools and dispatches scoped CDP/date/navigation requests', async t => {
+  const { state } = await setup(t); const b = await bridge(t, state, { expanded: true });
+  const transport = new StdioClientTransport({ command: process.execPath, args: [path.join(root, 'src', 'mcp.js')], env: { ...process.env, PAIRED_BROWSER_PIPE: state.pipe, PAIRED_BROWSER_TOKEN: state.token, PAIRED_BROWSER_WORKSPACE: 'C:\\workspace' }, stderr: 'pipe' });
+  const client = new Client({ name: 'expanded-tool-verification', version: '1.0.0' }); t.after(() => client.close());
+  await client.connect(transport); const tools = await client.listTools(); assert.equal(tools.tools.length, 44);
+  for (const name of ['browser_type','browser_set_combobox','browser_upload_file','browser_get_new_tab','browser_select_frame','browser_extract_list','browser_download_status']) assert.ok(tools.tools.some(t=>t.name===name));
+  assert.equal((await client.callTool({ name:'browser_open', arguments:{url:'https://example.com/'}})).isError,undefined);
+  for (const [name,args] of [['browser_hover',{selector:'#button',activate:true}],['browser_click',{selector:'#button',mode:'cdp'}],['browser_set_date',{selector:'#date',date:'2028-02-29'}],['browser_navigate',{url:'https://example.com/next'}]]) {
+    const result = await client.callTool({name,arguments:args}); assert.ok(!result.isError,JSON.stringify(result));
+  }
+  const commands = b.calls.filter(c=>['activate','hover','pointer_click','set_date','navigate'].includes(c.operation));
+  assert.deepEqual(commands.map(c=>c.operation),['activate','hover','pointer_click','set_date','navigate']);
+  assert.ok(commands.every(c=>c.windowId===20&&c.args.authorization.tabId===100));
+});
+test('oversized native control command is rejected before dispatch without disconnecting bridge', async t => {
+  const {state} = await setup(t); const b = await bridge(t,state);
+  const session = await rpc('session.start',{workspace:'C:\\workspace'},{state}); await rpc('page.open',{sessionId:session.sessionId,url:'https://example.com/'},{state});
+  await assert.rejects(rpc('page.evaluate',{sessionId:session.sessionId,expression:'x'.repeat(1024*1024)},{state}),{code:'MESSAGE_TOO_LARGE'});
+  assert.equal(b.calls.some(c=>c.operation==='evaluate'),false);assert.equal((await rpc('doctor',{}, {state})).bridges.length,1);
 });

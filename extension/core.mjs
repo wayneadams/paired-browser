@@ -52,7 +52,7 @@ export function resultMessages(identity, id, payload) {
 }
 
 export function tabInfo(tab) {
-  return { tabId: tab.id, windowId: tab.windowId, url: tab.url || tab.pendingUrl || '', title: tab.title || '', active: !!tab.active };
+  return { tabId: tab.id, windowId: tab.windowId, url: tab.url || tab.pendingUrl || '', title: tab.title || '', active: !!tab.active, ...(Number.isInteger(tab.openerTabId) ? { openerTabId: tab.openerTabId } : {}) };
 }
 
 export function withTimeout(promise, ms, code = 'TIMEOUT') {
