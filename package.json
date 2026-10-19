@@ -1,0 +1,25 @@
+{
+  "name": "paired-browser",
+  "version": "0.1.0",
+  "private": true,
+  "description": "Workspace-paired Edge routing with shared MCP and CLI sessions",
+  "type": "module",
+  "engines": {
+    "node": ">=22"
+  },
+  "bin": {
+    "paired-browser": "./src/cli.js"
+  },
+  "scripts": {
+    "test": "node --test test/*.test.js",
+    "check": "node scripts/check.js",
+    "broker": "node src/cli.js broker",
+    "mcp": "node src/mcp.js",
+    "build:native": "dotnet build native/PairedBrowser.Native.csproj -c Release"
+  },
+  "dependencies": {
+    "@modelcontextprotocol/sdk": "^1.30.0",
+    "zod": "^3.25.0"
+  },
+  "license": "MIT"
+}

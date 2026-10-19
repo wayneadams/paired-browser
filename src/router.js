@@ -1,0 +1,220 @@
+import path from 'node:path';
+import { randomUUID } from 'node:crypto';
+import { fail } from './errors.js';
+const PAGE_OPERATIONS = new Set(['open', 'tabs', 'close', 'snapshot', 'evaluate', 'click', 'fill', 'select', 'screenshot', 'console', 'network', 'dialog', 'activate']);
+const GUID_ZERO = '00000000-0000-0000-0000-000000000000';
+const processIs = (w, name) => w.process?.toLowerCase() === name.toLowerCase();
+const identity = w => ({ hwnd: String(w.hwnd), pid: w.pid, startTime: w.startTime });
+const sameIdentity = (w, expected) => String(w.hwnd) === expected.hwnd && w.pid === expected.pid && !!w.startTime && w.startTime === expected.startTime;
+const eligible = w => w.className === 'Chrome_WidgetWin_1' && w.desktopHresult === 0 && w.desktopId && w.desktopId !== GUID_ZERO && !!w.title && !!w.startTime;
+const escapeRegex = text => text.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+export function workspaceWindowMatches(window, workspace) {
+  const base = path.win32.basename(workspace.replace(/[\\/]+$/, ''));
+  return processIs(window, 'Code') && eligible(window) && new RegExp(`(?:^| - )${escapeRegex(base)} - Visual Studio Code(?:$| \\[)`).test(window.title);
+}
+export function validateUrl(url) {
+  let parsed;
+  try { parsed = new URL(url); } catch { fail('INVALID_URL', 'A fully qualified URL is required.'); }
+  if (!['http:', 'https:', 'file:'].includes(parsed.protocol)) fail('URL_NOT_ALLOWED', 'Only http, https, and file URLs are allowed.');
+  return parsed.href;
+}
+export class Router {
+  constructor({ discover, commandTimeout = 30000 }) {
+    this.discover = discover;
+    this.commandTimeout = commandTimeout;
+    this.bridges = new Map();
+    this.mappings = new Map();
+    this.sessions = new Map();
+    this.leases = new Map();
+    this.queues = new Map();
+  }
+  registerBridge(meta, dispatch, connection) {
+    for (const key of ['bridgeId', 'profileId', 'epoch']) if (typeof meta[key] !== 'string' || !meta[key] || meta[key].length > 128) fail('INVALID_BRIDGE', `Missing or invalid ${key}.`);
+    if (this.bridges.has(meta.bridgeId)) fail('BRIDGE_ALREADY_CONNECTED', 'Bridge identity is already connected. Use a fresh connection identity.');
+    const bridge = { bridgeId: meta.bridgeId, profileId: meta.profileId, epoch: meta.epoch, dispatch, connection, windows: [], inventoryAt: null };
+    this.bridges.set(meta.bridgeId, bridge);
+    return bridge;
+  }
+  disconnectBridge(bridgeId, connection) {
+    const bridge = this.bridges.get(bridgeId);
+    if (!bridge || bridge.connection !== connection) return;
+    this.bridges.delete(bridgeId);
+    for (const [key, mapping] of this.mappings) if (mapping.bridgeId === bridgeId) this.mappings.delete(key);
+    // Existing sessions retain their old identities and fail closed, never adopt another connection.
+  }
+  bridge(meta) {
+    const bridge = this.bridges.get(meta.bridgeId);
+    if (!bridge || bridge.profileId !== meta.profileId || bridge.epoch !== meta.epoch) fail('BRIDGE_STALE', 'Bridge registration is missing or stale.');
+    return bridge;
+  }
+  inventory(meta) {
+    const bridge = this.bridge(meta);
+    if (!Array.isArray(meta.windows) || meta.windows.length > 1000) fail('INVALID_INVENTORY', 'Expected bounded window inventory.');
+    const windows = meta.windows.map(w => {
+      if (!Number.isInteger(w.windowId) || !Array.isArray(w.tabs) || w.tabs.length > 10000 || w.tabs.some(t => !Number.isInteger(t.tabId))) fail('INVALID_INVENTORY', 'Invalid window or tab metadata.');
+      return { windowId: w.windowId, tabs: w.tabs.map(t => ({ tabId: t.tabId, url: t.url, title: t.title, active: !!t.active })) };
+    });
+    if (new Set(windows.map(w => w.windowId)).size !== windows.length) fail('INVALID_INVENTORY', 'Window IDs must be unique.');
+    const tabIds = windows.flatMap(w => w.tabs.map(t => t.tabId));
+    if (new Set(tabIds).size !== tabIds.length) fail('INVALID_INVENTORY', 'Tab IDs must be unique across the entire browser inventory.');
+    bridge.windows = windows;
+    bridge.inventoryAt = Date.now();
+    for (const [key, mapping] of this.mappings) if (mapping.bridgeId === bridge.bridgeId && !windows.some(w => w.windowId === mapping.windowId)) this.mappings.delete(key);
+  }
+  async map(meta) {
+    const bridge = this.bridge(meta);
+    const hwnd = meta.native?.parentWindow;
+    if (typeof hwnd !== 'string' || !/^[1-9][0-9]*$/.test(hwnd)) fail('NATIVE_WINDOW_UNAVAILABLE', 'The registration page has no native HWND. Activate the pairing page and retry.');
+    if (!Number.isInteger(meta.windowId) || !Number.isInteger(meta.tabId) || typeof meta.nonce !== 'string' || meta.nonce.length < 16) fail('INVALID_MAPPING', 'Registration needs windowId, tabId, and a nonce.');
+    const window = bridge.windows.find(w => w.windowId === meta.windowId);
+    if (!window?.tabs.some(t => t.tabId === meta.tabId)) fail('INVENTORY_STALE', 'Registration tab is not in the current bridge inventory.');
+    const candidates = (await this.discover()).filter(w => eligible(w) && processIs(w, 'msedge') && String(w.hwnd) === hwnd);
+    if (candidates.length !== 1) fail('INVALID_NATIVE_WINDOW', 'Native caller is not a unique eligible Edge window.');
+    if (this.bridges.get(bridge.bridgeId) !== bridge || !bridge.windows.find(w => w.windowId === meta.windowId)?.tabs.some(t => t.tabId === meta.tabId)) fail('BRIDGE_STALE', 'Bridge or registration tab changed during mapping.');
+    const key = `${bridge.bridgeId}:${meta.windowId}`;
+    const collision = [...this.mappings.values()].find(m => m.hwnd === hwnd && (m.bridgeId !== bridge.bridgeId || m.windowId !== meta.windowId));
+    if (collision) fail('MAPPING_COLLISION', 'An Edge HWND is already mapped to another live profile/window.');
+    const existing = this.mappings.get(key);
+    if (existing && !sameIdentity(candidates[0], existing.identity)) fail('MAPPING_COLLISION', 'Browser window identity changed. Reconnect the extension bridge.');
+    const mapping = { key, bridgeId: bridge.bridgeId, profileId: bridge.profileId, epoch: bridge.epoch, windowId: meta.windowId, hwnd, identity: identity(candidates[0]), registeredAt: Date.now() };
+    this.mappings.set(key, mapping);
+    return mapping;
+  }
+  async doctor() {
+    return { version: 1, windows: await this.discover(), bridges: [...this.bridges.values()].map(b => ({ bridgeId: b.bridgeId, profileId: b.profileId, epoch: b.epoch, inventoryAt: b.inventoryAt, windows: b.windows })), mappings: [...this.mappings.values()], sessions: this.listSessions() };
+  }
+  async start(params) {
+    if (typeof params.workspace !== 'string' || !params.workspace.trim()) fail('WORKSPACE_REQUIRED', 'Provide the host editor workspace path.');
+    const windows = await this.discover();
+    const editors = windows.filter(w => processIs(w, 'Code') && eligible(w) && (params.editorHwnd ? String(w.hwnd) === String(params.editorHwnd) : workspaceWindowMatches(w, params.workspace)));
+    if (editors.length !== 1) fail(editors.length ? 'EDITOR_AMBIGUOUS' : 'EDITOR_MISSING', 'Could not select exactly one VS Code editor. Use doctor and pass editorHwnd explicitly.', { candidates: editors.map(w => ({ hwnd: w.hwnd, title: w.title })) });
+    const editor = editors[0];
+    const mappings = [...this.mappings.values()].filter(m => {
+      const edge = windows.find(w => eligible(w) && processIs(w, 'msedge') && sameIdentity(w, m.identity));
+      const bridge = this.bridges.get(m.bridgeId);
+      return edge?.desktopId === editor.desktopId && bridge?.epoch === m.epoch && bridge.windows.some(w => w.windowId === m.windowId) && (!params.profileId || m.profileId === params.profileId) && (params.windowId === undefined || m.windowId === params.windowId);
+    });
+    if (mappings.length !== 1) fail(mappings.length ? 'PAIR_AMBIGUOUS' : 'PAIR_MISSING', 'No unique registered Edge window shares this editor desktop. Load the extension and pair its registration page; select profileId/windowId if necessary.', { candidates: mappings.map(m => ({ profileId: m.profileId, windowId: m.windowId, hwnd: m.hwnd })) });
+    const mapping = mappings[0];
+    const session = { sessionId: randomUUID(), workspace: params.workspace, label: params.label || path.win32.basename(params.workspace), editorHwnd: String(editor.hwnd), editorIdentity: identity(editor), desktopId: editor.desktopId, profileId: mapping.profileId, windowId: mapping.windowId, bridgeId: mapping.bridgeId, epoch: mapping.epoch, edgeIdentity: mapping.identity, generation: randomUUID(), pages: new Map(), currentPageId: null };
+    this.sessions.set(session.sessionId, session);
+    return this.publicSession(session);
+  }
+  publicSession(session) { const { pages, editorIdentity, edgeIdentity, ...publicFields } = session; return { ...publicFields, pageCount: pages.size }; }
+  listSessions() { return [...this.sessions.values()].map(s => this.publicSession(s)); }
+  session(id) { const s = this.sessions.get(id); if (!s) fail('SESSION_MISSING', 'Unknown session handle.'); return s; }
+  async verify(session) {
+    const bridge = this.bridges.get(session.bridgeId);
+    if (!bridge || bridge.epoch !== session.epoch || bridge.profileId !== session.profileId) fail('ROUTE_STALE', 'The original extension connection is gone. Create a new session; tabs are not automatically adopted.');
+    const mapping = this.mappings.get(`${session.bridgeId}:${session.windowId}`);
+    if (!mapping || mapping.hwnd !== session.edgeIdentity.hwnd) fail('ROUTE_STALE', 'The original Edge mapping is no longer valid.');
+    const windows = await this.discover();
+    const editor = windows.find(w => eligible(w) && processIs(w, 'Code') && sameIdentity(w, session.editorIdentity));
+    const edge = windows.find(w => eligible(w) && processIs(w, 'msedge') && sameIdentity(w, session.edgeIdentity));
+    if (!editor || !edge || editor.desktopId !== session.desktopId || edge.desktopId !== session.desktopId) fail('ROUTE_STALE', 'Editor or Edge identity/desktop changed. No window will be moved automatically.');
+    if (this.bridges.get(session.bridgeId) !== bridge || this.mappings.get(`${session.bridgeId}:${session.windowId}`) !== mapping || !bridge.windows.some(w => w.windowId === session.windowId)) fail('ROUTE_STALE', 'Bridge mapping or window inventory changed during route validation.');
+    return bridge;
+  }
+  async dispatch(session, operation, args) {
+    const bridge = await this.verify(session);
+    if (!PAGE_OPERATIONS.has(operation)) fail('UNKNOWN_OPERATION', `Unsupported operation: ${operation}`);
+    const result = await bridge.dispatch(session.windowId, operation, args);
+    try { await this.verify(session); } catch (error) {
+      fail('ROUTE_CHANGED_DURING_OPERATION', 'Route changed while an operation was in flight. Its effect may have occurred; do not blindly repeat it.', { cause: error.code, result });
+    }
+    return result;
+  }
+  async tabs(session) {
+    const result = await this.dispatch(session, 'tabs', {});
+    if (!result || !Array.isArray(result.tabs)) fail('INVALID_BRIDGE_RESULT', 'Extension did not return tab metadata.');
+    return result.tabs;
+  }
+  page(session, pageId) {
+    const page = session.pages.get(pageId || session.currentPageId);
+    if (!page) fail('PAGE_MISSING', 'No owned page selected for this session.');
+    return page;
+  }
+  publicPage(session, page) { return { ...page, sessionId: session.sessionId, windowId: session.windowId, profileId: session.profileId, generation: session.generation }; }
+  leaseKey(session, tabId) { return `${session.bridgeId}:${tabId}`; }
+  forgetPage(session, page) {
+    session.pages.delete(page.pageId);
+    if (this.leases.get(this.leaseKey(session, page.tabId)) === session.sessionId) this.leases.delete(this.leaseKey(session, page.tabId));
+    if (session.currentPageId === page.pageId) session.currentPageId = [...session.pages.keys()].at(-1) || null;
+  }
+  async queued(key, fn) {
+    const previous = this.queues.get(key) || Promise.resolve();
+    const next = previous.catch(() => {}).then(fn);
+    this.queues.set(key, next);
+    try { return await next; } finally { if (this.queues.get(key) === next) this.queues.delete(key); }
+  }
+  async request(method, params = {}) {
+    if (method === 'doctor') return this.doctor();
+    if (method === 'session.start') return this.start(params);
+    if (method === 'session.list') return { sessions: this.listSessions() };
+    if (typeof params.sessionId !== 'string') fail('SESSION_REQUIRED', 'Provide a sessionId.');
+    return this.queued(`session:${params.sessionId}`, async () => {
+      const session = this.session(params.sessionId);
+      if (method === 'session.end') {
+        if (params.cleanup !== false) {
+          for (const page of [...session.pages.values()]) {
+            if (page.borrowed || page.pinned) continue;
+            const tabs = await this.tabs(session);
+            if (tabs.some(t => t.tabId === page.tabId && t.windowId === session.windowId)) await this.dispatch(session, 'close', { tabId: page.tabId, authorization: { sessionId: session.sessionId, pageId: page.pageId, tabId: page.tabId } });
+            else if (tabs.some(t => t.tabId === page.tabId)) fail('PAGE_MOVED', 'Owned page moved outside its routed window. It was not closed.');
+            this.forgetPage(session, page);
+          }
+        }
+        const retained = [...session.pages.values()].map(p => this.publicPage(session, p));
+        for (const page of [...session.pages.values()]) this.forgetPage(session, page);
+        this.sessions.delete(session.sessionId);
+        return { sessionId: session.sessionId, ended: true, retained };
+      }
+      if (method === 'page.open') {
+        const url = validateUrl(params.url);
+        const create = async () => this.dispatch(session, 'open', { url, background: params.background !== false });
+        const result = params.background === false ? await this.queued(`window:${session.bridgeId}:${session.windowId}`, create) : await create();
+        if (!Number.isInteger(result?.tabId) || result.windowId !== session.windowId) fail('INVALID_BRIDGE_RESULT', 'New tab did not belong to the routed window.');
+        if (this.leases.has(this.leaseKey(session, result.tabId))) fail('TAB_LEASED', 'Extension returned an already-leased tab as a newly created page. Existing ownership was preserved.');
+        const page = { pageId: randomUUID(), tabId: result.tabId, url: result.url || url, title: result.title || '', pinned: false, borrowed: false };
+        session.pages.set(page.pageId, page); session.currentPageId = page.pageId;
+        this.leases.set(this.leaseKey(session, page.tabId), session.sessionId);
+        return this.publicPage(session, page);
+      }
+      if (method === 'page.list') {
+        const tabs = await this.tabs(session);
+        return { pages: [...session.pages.values()].map(p => {
+          const tab = tabs.find(t => t.tabId === p.tabId && t.windowId === session.windowId);
+          if (tab) { p.url = tab.url || p.url; p.title = tab.title || ''; }
+          return this.publicPage(session, { ...p, present: !!tab, active: !!tab?.active });
+        }) };
+      }
+      if (method === 'page.adopt') {
+        if (!Number.isInteger(params.tabId)) fail('TAB_REQUIRED', 'Explicit tabId required for borrowing a user tab.');
+        const tab = (await this.tabs(session)).find(t => t.tabId === params.tabId && t.windowId === session.windowId);
+        if (!tab) fail('TAB_OUT_OF_SCOPE', 'Tab is not in this session window.');
+        const lease = this.leases.get(this.leaseKey(session, tab.tabId));
+        if (lease) fail('TAB_LEASED', 'Tab is already owned or borrowed by a live session.');
+        const page = { pageId: randomUUID(), tabId: tab.tabId, url: tab.url, title: tab.title, pinned: false, borrowed: true };
+        session.pages.set(page.pageId, page); session.currentPageId = page.pageId; this.leases.set(this.leaseKey(session, page.tabId), session.sessionId);
+        return this.publicPage(session, page);
+      }
+      const operation = method.startsWith('page.') ? method.slice(5) : '';
+      if (!PAGE_OPERATIONS.has(operation) && operation !== 'pin') fail('UNKNOWN_METHOD', `Unknown method: ${method}`);
+      const page = this.page(session, params.pageId);
+      const tab = (await this.tabs(session)).find(t => t.tabId === page.tabId);
+      if (!tab || tab.windowId !== session.windowId) fail('PAGE_MOVED_OR_CLOSED', 'Page is no longer present in its routed window. It will not be moved or replaced.');
+      page.url = tab.url || page.url; page.title = tab.title || '';
+      if (operation === 'pin') { page.pinned = params.pinned !== false; return this.publicPage(session, page); }
+      if (operation === 'close' && page.borrowed) { this.forgetPage(session, page); return { released: true, borrowed: true, tabId: page.tabId }; }
+      const { sessionId, pageId, ...args } = params;
+      const authorization = { sessionId: session.sessionId, pageId: page.pageId, tabId: page.tabId, borrowed: page.borrowed };
+      const perform = async () => {
+        if (params.activate === true && operation !== 'activate') await this.dispatch(session, 'activate', { tabId: page.tabId, authorization });
+        return this.dispatch(session, operation, { ...args, tabId: page.tabId, authorization });
+      };
+      const result = operation === 'activate' || params.activate === true ? await this.queued(`window:${session.bridgeId}:${session.windowId}`, perform) : await perform();
+      if (operation === 'close') this.forgetPage(session, page);
+      return { page: this.publicPage(session, page), result };
+    });
+  }
+}

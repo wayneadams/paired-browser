@@ -1,0 +1,6 @@
+node_modules/
+native/bin/
+native/obj/
+scratch/
+artifacts/
+*.log

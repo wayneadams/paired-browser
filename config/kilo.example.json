@@ -1,0 +1,13 @@
+{
+  "mcp": {
+    "paired-browser": {
+      "type": "local",
+      "command": ["node", "C:\\Users\\Administrator\\workspace\\paired-browser\\src\\mcp.js"],
+      "environment": {
+        "PAIRED_BROWSER_WORKSPACE": "C:\\Users\\Administrator\\workspace"
+      },
+      "enabled": true,
+      "timeout": 60000
+    }
+  }
+}

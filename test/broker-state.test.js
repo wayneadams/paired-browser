@@ -1,0 +1,52 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import fs from 'node:fs/promises';
+import path from 'node:path';
+import { fileURLToPath } from 'node:url';
+import { spawn } from 'node:child_process';
+import { randomUUID } from 'node:crypto';
+import { startBroker } from '../src/broker.js';
+import { loadState } from '../src/config.js';
+import { rpc } from '../src/transport.js';
+const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
+const scratch = path.join(root, 'scratch');
+test('broker persistence restricts token file and duplicate bind cannot overwrite it', { skip: process.platform !== 'win32' }, async t => {
+  await fs.mkdir(scratch, { recursive: true });
+  const temporary = await fs.mkdtemp(path.join(scratch, 'state-test-'));
+  const saved = Object.fromEntries(['LOCALAPPDATA', 'PAIRED_BROWSER_TOKEN', 'PAIRED_BROWSER_PIPE', 'PAIRED_BROWSER_STATE_DIR'].map(key => [key, process.env[key]]));
+  Object.assign(process.env, { LOCALAPPDATA: temporary, PAIRED_BROWSER_TOKEN: randomUUID(), PAIRED_BROWSER_PIPE: `\\\\.\\pipe\\paired-state-test-${randomUUID()}` });
+  delete process.env.PAIRED_BROWSER_STATE_DIR;
+  t.after(async () => {
+    for (const [key, value] of Object.entries(saved)) value === undefined ? delete process.env[key] : process.env[key] = value;
+    const resolved = path.resolve(temporary);
+    assert.ok(resolved.startsWith(path.resolve(scratch) + path.sep));
+    await fs.rm(resolved, { recursive: true, force: true });
+    await fs.rmdir(scratch).catch(() => {});
+  });
+  const broker = await startBroker({ discover: async () => [] });
+  t.after(() => broker.close());
+  const file = path.join(temporary, 'paired-browser', 'broker.json');
+  const original = await fs.readFile(file, 'utf8');
+  process.env.PAIRED_BROWSER_TOKEN = 'a-new-token-that-must-not-overwrite-the-active-one';
+  await assert.rejects(startBroker({ discover: async () => [] }), { code: 'EADDRINUSE' });
+  assert.equal(await fs.readFile(file, 'utf8'), original);
+  delete process.env.PAIRED_BROWSER_TOKEN;
+  const loaded = await loadState();
+  assert.equal((await rpc('doctor', {}, { state: loaded })).windows.length, 0);
+  // No explicit pipe/token variables: the real native host must read BOTH from state.
+  const native = path.join(root, 'native', 'bin', 'Release', 'net9.0-windows', 'PairedBrowser.Native.exe');
+  const env = { ...process.env }; delete env.PAIRED_BROWSER_PIPE; delete env.PAIRED_BROWSER_TOKEN;
+  const child = spawn(native, [`chrome-extension://${'a'.repeat(32)}/`, '--parent-window=0'], { env, windowsHide: true });
+  t.after(() => child.kill());
+  const message = Buffer.from(JSON.stringify({ version: 1, kind: 'hello', bridgeId: randomUUID(), profileId: randomUUID(), epoch: randomUUID() }));
+  const size = Buffer.alloc(4); size.writeUInt32LE(message.length);
+  child.stdin.write(Buffer.concat([size, message]));
+  const response = await new Promise((resolve, reject) => {
+    let data = Buffer.alloc(0), stderr = '';
+    const timer = setTimeout(() => reject(new Error('Native state-file handshake timed out: ' + stderr)), 5000);
+    child.stderr.on('data', chunk => stderr += chunk);
+    child.on('error', reject);
+    child.stdout.on('data', chunk => { data = Buffer.concat([data, chunk]); if (data.length >= 4 && data.length >= data.readUInt32LE(0) + 4) { clearTimeout(timer); resolve(JSON.parse(data.subarray(4, data.readUInt32LE(0) + 4))); } });
+  });
+  assert.equal(response.kind, 'hello.ack');
+});
