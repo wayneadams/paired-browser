@@ -2,6 +2,7 @@
   "manifest_version": 3,
   "name": "Paired Browser Bridge",
   "version": "0.1.0",
+  "key": "MIIBIjANBgkqhkiG9w0BAQEFAAOCAQ8AMIIBCgKCAQEAsACswkc79TEK5BBIu3/qY/d5m5B9BKGL+dYiHY4oGJK/SZnfzfCyw8hxR530AecDm0em/siIULFbae2XgPAr1OTyHpWhBI/tG89RMdw5WbJZhxsOdbsN+QIJXcusB57Jkmt6VVOx1qx5+r6BJ+J3KRlkM/9HT7w/VfKvSDRt8OZILieWm+kYB5krR41H3IfKAa1wmXBhPYHPWa70poH1/GoGBHiyATTL231FPxZs1XLIomfbd1MhWMJYZmj61hhUEPanR6/LGFtPalYWEbcFCvXmCDuhcgnQD9Lmq2Fc4FX/PANhxNwopjcKcOhKHRHy/W2pJptfgaWay5/86Gr00QIDAQAB",
   "description": "Explicit-window native bridge for Paired Browser.",
   "permissions": ["nativeMessaging", "storage", "tabs", "scripting", "debugger", "alarms"],
   "host_permissions": ["<all_urls>"],

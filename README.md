@@ -24,6 +24,14 @@ npm test
 
 Native integration tests skip on non-Windows or without a built executable. Build first to run the complete suite. Nothing in dependency installation, the build, or the tests registers a native host or changes global MCP settings. The native host must be registered separately before loading the unpacked `extension` directory in Edge.
 
+## Explicit native host installation
+
+Run `powershell -ExecutionPolicy Bypass -File .\scripts\install.ps1` to install dependencies, build the native helper, and register its user-level Edge native host. Then use Edge's **Load unpacked** on the `extension` directory.
+
+The manifest's stable public key determines the extension ID automatically. No copying of extension metadata is required. The installer does not load the extension, start a broker, or edit global MCP configuration.
+
+For separate generation or registration, run `.\scripts\setup-host.ps1` or `.\scripts\setup-host.ps1 -Register`. Generation writes only `artifacts/native-host.json`; registration uses only the current user's Edge native-host entry. `.\scripts\setup-host.ps1 -Unregister` removes that entry. Stop the broker and remove the unpacked extension separately when uninstalling.
+
 ## CLI workflow
 
 Start the broker in a terminal that stays running:
