@@ -10,6 +10,11 @@ mouse, date, combobox, select, and virtualized-list behavior. The paired-browser
 implementations are original code. No Agent360 source was copied or vendored.
 This entry records the reference, not a claim that Agent360 code is included.
 
+Chromium Page/Emulation handlers and the Windows snapshot backend were also
+reviewed to distinguish renderer-surface capture from PrintWindow capture and
+to assess explicit focus emulation. No Chromium code was copied. Source links
+and the unverified cloaked-window limitations are documented in README.md.
+
 Dependencies
 ============
 

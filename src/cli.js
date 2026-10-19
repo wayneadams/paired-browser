@@ -5,9 +5,10 @@ import { fileURLToPath } from 'node:url';
 import { rpc } from './transport.js';
 import { startBroker } from './broker.js';
 import { errorObject, fail } from './errors.js';
+import { requireCaptureOptions } from './capture-options.js';
 export function parse(argv) {
   const options = {}, words = [];
-  const booleans = new Set(['background', 'foreground', 'no-cleanup', 'unpin', 'help', 'activate', 'ctrl', 'alt', 'shift', 'meta', 'clear', 'uncheck', 'hidden']);
+  const booleans = new Set(['background', 'foreground', 'no-cleanup', 'unpin', 'help', 'activate', 'ctrl', 'alt', 'shift', 'meta', 'clear', 'uncheck', 'hidden', 'focus-emulation']);
   const valued = new Set(['session', 'page', 'workspace', 'editor-hwnd', 'profile', 'window', 'label', 'output', 'json', 'timeout', 'mode', 'frame', 'selector', 'text', 'text-gone', 'code', 'x', 'y', 'delta-x', 'delta-y', 'steps', 'container', 'max-rows', 'stable-rounds', 'scroll-step', 'event', 'since', 'ready-state', 'tab', 'filename']);
   for (let i = 0; i < argv.length; i++) {
     const arg = argv[i];
@@ -86,7 +87,7 @@ export async function main(argv = process.argv.slice(2)) {
       break;
     case 'open': method = 'page.open'; params.url = words[1]; params.background = !o.foreground; break;
     case 'tabs': method = 'page.list'; break;
-    case 'snapshot': case 'console': case 'network': case 'screenshot': case 'close': case 'activate': method = `page.${command}`; break;
+    case 'snapshot': case 'console': case 'network': case 'screenshot': case 'close': case 'activate': method = `page.${command}`; if(command==='screenshot'){if(o.timeout)params.timeout=integer(o.timeout,'timeout');if(o['focus-emulation'])params.focusEmulation=true;} break;
     case 'pin': method = 'page.pin'; params.pinned = !o.unpin; break;
     case 'adopt': method = 'page.adopt'; params.tabId = integer(words[1], 'tabId'); break;
     case 'evaluate': case 'eval': method = 'page.evaluate'; params.expression = words[1]; if (!params.expression) fail('INVALID_ARGUMENT', 'evaluate requires an expression.'); break;
@@ -117,6 +118,7 @@ export async function main(argv = process.argv.slice(2)) {
     default: fail('INVALID_ARGUMENT', `Unknown command ${command}. Run --help.`);
   }
   if (o.timeout && ['wait', 'wait-network', 'extract-list', 'set-date', 'select-option', 'combobox', 'check'].includes(command)) params.timeout = integer(o.timeout, 'timeout');
+  if(command==='screenshot'&&(params.timeout!==undefined||params.focusEmulation===true))await requireCaptureOptions(params.sessionId,rpc);
   const result = await rpc(method, params, { timeout: o.timeout ? integer(o.timeout, 'timeout') + 10000 : undefined });
   if (command === 'screenshot' && o.output) {
     const image = result.result || result;

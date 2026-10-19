@@ -16,16 +16,17 @@ import { win } from './fixtures.js';
 import { PAGE_OPERATIONS } from '../src/capabilities.js';
 const origin = `chrome-extension://${'a'.repeat(32)}/`;
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
-async function setup(t) {
+async function setup(t, { cloaked = false } = {}) {
   const state = { token: randomUUID(), pipe: process.platform === 'win32' ? `\\\\.\\pipe\\paired-browser-test-${randomUUID()}` : path.join(os.tmpdir(), `paired-${randomUUID()}.sock`) };
   const windows = [win(1, 'Code', 'a', 'workspace - Visual Studio Code'), win(2, 'msedge', 'a', 'Edge')];
+  windows[1].cloaked=cloaked;
   const router = new Router({ discover: async () => structuredClone(windows), commandTimeout: 1000 });
   const broker = await startBroker({ state, router });
   t.after(async () => { await broker.close(); if (process.platform !== 'win32') await fs.unlink(state.pipe).catch(() => {}); });
   return { state, router, broker };
 }
-async function bridge(t, state, { chunked = false, expanded = false, png = false } = {}) {
-  const meta = { version: 1, bridgeId: randomUUID(), profileId: randomUUID(), epoch: randomUUID(), auth: state.token, native: { origin, parentWindow: '0' }, ...(expanded ? { capabilities: [...PAGE_OPERATIONS], metadataVersion: 2, extensionVersion: '0.2.0' } : {}) };
+async function bridge(t, state, { chunked = false, expanded = false, png = false, captureControls = false, captureFailure = false } = {}) {
+  const meta = { version: 1, bridgeId: randomUUID(), profileId: randomUUID(), epoch: randomUUID(), auth: state.token, native: { origin, parentWindow: '0' }, ...(expanded ? { capabilities: [...PAGE_OPERATIONS], metadataVersion: 2, extensionVersion: captureControls?'0.2.1':'0.2.0' } : {}) };
   const socket = net.createConnection(state.pipe);
   const waiters = [];
   let tabs = [{ tabId: 10, windowId: 20, url: 'https://example.com', title: 'Pairing page' }];
@@ -38,6 +39,7 @@ async function bridge(t, state, { chunked = false, expanded = false, png = false
     if (index >= 0) waiters.splice(index, 1)[0].resolve(message);
     if (message.kind !== 'command') return;
     calls.push(message);
+    if(captureFailure&&message.operation==='screenshot'){outgoing({kind:'result',version:1,id:message.id,error:{code:'CAPTURE_UNAVAILABLE',message:'No presented surface',details:{captureTimeoutMs:20000,requestInFlight:true}}});return;}
     let result;
     if (message.operation === 'tabs') result = { tabs };
     else if (message.operation === 'open') { result = { tabId: nextTab++, windowId: message.windowId, url: message.args.url, title: 'Test' }; tabs.push(result); }
@@ -136,4 +138,24 @@ test('MCP screenshot path saves PNG while still returning an image, with no over
   const existing=await client.callTool({name:'browser_screenshot',arguments:{path:'review/capture.png'}});assert.equal(existing.isError,true);assert.equal(JSON.parse(existing.content[0].text).error.code,'SCREENSHOT_EXISTS');
   const outside=await client.callTool({name:'browser_screenshot',arguments:{path:'../outside.png'}});assert.equal(outside.isError,true);assert.equal(JSON.parse(outside.content[0].text).error.code,'SCREENSHOT_OUTSIDE_WORKSPACE');
   assert.equal(b.calls.filter(c=>c.operation==='screenshot').length,1);
+});
+async function captureClient(t,state){
+  const client=new Client({name:'capture-options-verification',version:'1.0.0'});t.after(()=>client.close());
+  await client.connect(new StdioClientTransport({command:process.execPath,args:[path.join(root,'src','mcp.js')],env:{...process.env,PAIRED_BROWSER_PIPE:state.pipe,PAIRED_BROWSER_TOKEN:state.token,PAIRED_BROWSER_WORKSPACE:'C:\\workspace'},stderr:'pipe'}));
+  await client.callTool({name:'browser_open',arguments:{url:'https://example.com'}});return client;
+}
+test('MCP refuses new screenshot options on cached old workers before capture or activation',async t=>{
+  const {state}=await setup(t);const b=await bridge(t,state,{expanded:true,png:true});const client=await captureClient(t,state);
+  const response=await client.callTool({name:'browser_screenshot',arguments:{timeout:20000,activate:true,focusEmulation:true}});
+  assert.equal(response.isError,true);assert.equal(JSON.parse(response.content[0].text).error.code,'EXTENSION_RELOAD_REQUIRED');assert.equal(b.calls.some(c=>['activate','screenshot'].includes(c.operation)),false);
+});
+test('MCP forwards explicit tab activation and capture controls to supported worker',async t=>{
+  const {state}=await setup(t);const b=await bridge(t,state,{expanded:true,png:true,captureControls:true});const client=await captureClient(t,state);
+  const response=await client.callTool({name:'browser_screenshot',arguments:{timeout:12000,activate:true,focusEmulation:true}});assert.ok(!response.isError,JSON.stringify(response));
+  const commands=b.calls.filter(c=>['activate','screenshot'].includes(c.operation));assert.deepEqual(commands.map(c=>c.operation),['activate','screenshot']);assert.equal(commands[1].args.timeout,12000);assert.equal(commands[1].args.focusEmulation,true);
+});
+test('MCP capture failures retain pending diagnostics and expose native desktop cloaking',async t=>{
+  const {state}=await setup(t,{cloaked:true});await bridge(t,state,{expanded:true,captureControls:true,captureFailure:true});const client=await captureClient(t,state);
+  const response=await client.callTool({name:'browser_screenshot',arguments:{}});assert.equal(response.isError,true);
+  const error=JSON.parse(response.content[0].text).error;assert.equal(error.code,'CAPTURE_UNAVAILABLE');assert.equal(error.details.requestInFlight,true);assert.equal(error.details.nativeWindow.cloaked,true);assert.equal(error.details.nativeWindow.minimized,false);assert.match(error.details.desktopHint,/not being shown/);
 });

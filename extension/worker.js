@@ -4,6 +4,8 @@ import { INTERACTION_OPERATIONS, dispatchInteraction } from './interaction.mjs';
 import { FORM_OPERATIONS, dispatchForm } from './forms.mjs';
 import { NAVIGATION_OPERATIONS, dispatchNavigation } from './navigation.mjs';
 import { FILE_OPERATIONS, dispatchFile } from './files.mjs';
+import { CaptureController } from './capture.mjs';
+const captures=new CaptureController();
 const capabilities = ['open', 'tabs', 'close', 'snapshot', 'evaluate', 'click', 'fill', 'select', 'screenshot', 'console', 'network', 'dialog', 'activate', ...INTERACTION_OPERATIONS, ...FORM_OPERATIONS, ...NAVIGATION_OPERATIONS, ...FILE_OPERATIONS];
 
 const epoch = crypto.randomUUID();
@@ -81,7 +83,7 @@ async function connect() {
       }
     });
     helloTimer = setTimeout(() => { if (port === connection && !helloReady) connection.disconnect(); }, 10000);
-    post({ kind: 'hello', capabilities, metadataVersion: 2, extensionVersion: chrome.runtime.getManifest?.().version || '0.2.0' }, connection);
+    post({ kind: 'hello', capabilities, metadataVersion: 2, extensionVersion: chrome.runtime.getManifest?.().version || '0.2.1' }, connection);
   } catch (error) { port = undefined; console.warn(error.message); reconnect(); }
 }
 
@@ -225,7 +227,7 @@ chrome.debugger.onEvent.addListener((source, method, params) => {
   if (state.console.length > 300) state.console.splice(0, state.console.length - 300);
   if (state.network.length > 500) state.network.splice(0, state.network.length - 500);
 });
-chrome.debugger.onDetach.addListener(source => { debuggers.delete(source.tabId); });
+chrome.debugger.onDetach.addListener(source => { debuggers.delete(source.tabId);captures.clear(source.tabId); });
 
 async function frameContext(tabId, frameId, deadline) {
   await debuggerFor(tabId, deadline);
@@ -365,8 +367,20 @@ export async function dispatch(command) {
           unserializableValue: evaluation.result?.unserializableValue };
         }
       } else if (operation === 'screenshot') {
-        const capture = await cdp(tabId, 'Page.captureScreenshot', { format: 'png', fromSurface: true, captureBeyondViewport: false }, 'CAPTURE_UNAVAILABLE', budget(deadline));
-        result = { mimeType: 'image/png', data: capture.data };
+        const captureCtx=ctx(tabId);
+        result=await captures.capture(args,{
+          ...captureCtx,window,
+          sendCapture:params=>chrome.debugger.sendCommand({tabId},'Page.captureScreenshot',params),
+          captureState:async()=>{
+            await captureCtx.checked();
+            const measured=await cdp(tabId,'Runtime.evaluate',{expression:'({pageVisibility:document.visibilityState,documentReady:document.readyState,pageHasFocus:document.hasFocus()})',returnByValue:true,userGesture:false},'CAPTURE_DIAGNOSTIC_FAILED',budget(deadline,1000));
+            return measured.result?.value&&typeof measured.result.value==='object'?measured.result.value:{};
+          },
+          restoreCaptureFocus:async enabled=>{
+            await withTimeout(checkedTab(windowId,tabId),500,'CAPTURE_RESTORE_FAILED');
+            return cdp(tabId,'Emulation.setFocusEmulationEnabled',{enabled},'CAPTURE_RESTORE_FAILED',1500);
+          }
+        });
       } else if (operation === 'console') result = { messages: [...state.console], since: 'debugger attachment', bounded: 300 };
       else if (operation === 'network') result = { requests: [...state.network], since: 'debugger attachment', bounded: 500 };
       else {
@@ -418,6 +432,7 @@ chrome.tabs.onAttached.addListener(refreshInventory);
 chrome.tabs.onDetached.addListener(refreshInventory);
 chrome.tabs.onRemoved.addListener(tabId => {
   debuggers.delete(tabId);
+  captures.clear(tabId);
   for (const [windowId, record] of registrations) if (record.tabId === tabId) registrations.delete(windowId);
   saveRegistrations().catch(() => {});
   refreshInventory();

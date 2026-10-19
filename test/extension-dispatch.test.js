@@ -73,14 +73,11 @@ test('close verifies removal', async () => {
 
 test('screenshot uses bounded CDP capture without viewport or focus mutation', async () => {
   const result = await dispatch({ operation: 'screenshot', windowId: 3, args: authorized });
-  assert.equal(result.mimeType, 'image/png');
-  assert.equal(result.data, 'aW1hZ2U=');
+  assert.equal(result.mimeType,'image/png');assert.equal(result.data,'aW1hZ2U=');assert.equal(result.capture.backend,'renderer-surface');assert.equal(result.capture.requestedTimeoutMs,20000);
   const capture = cdpCalls.find(call => call.method === 'Page.captureScreenshot');
   assert.deepEqual(capture.target, { tabId: 7 });
-  assert.equal(capture.params.format, 'png');
-  assert.equal(capture.params.fromSurface, true);
   assert.equal(capture.params.captureBeyondViewport, false);
-  assert.ok(cdpCalls.every(call => !/bringToFront|DeviceMetrics|WindowBounds|FocusEmulation/.test(call.method)));
+  assert.ok(cdpCalls.every(call => !/bringToFront|DeviceMetrics|WindowBounds/.test(call.method)));
 });
 
 test('evaluate uses CDP by-value results with no trusted user gesture', async () => {

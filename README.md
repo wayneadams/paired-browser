@@ -121,6 +121,20 @@ Absolute PNG paths inside the session's workspace folders are also accepted. Rel
 
 Screenshot saving is implemented in the MCP adapter, not the Edge extension. Reconnect Kilo's `paired-browser` MCP to pick up the new parameter; no extension reload, native-host reinstall, or broker restart is needed for this change. Treat review screenshots as intermediates and delete them when the task is finished unless the user asked to keep them.
 
+### Capture timeouts and off-desktop windows (0.2.1)
+
+Capture has a dedicated 20-second default budget, still bounded by the broker's command deadline. Renderer painting does not guarantee that a compositor surface is presented. `CAPTURE_UNAVAILABLE` therefore remains possible with a longer timeout. Error details include tab activity, page visibility, timeout, pending-request status, and available native cloaking/minimization information. Tab activation is explicit; omitted `activate` leaves tab selection unchanged. Report capture limitations rather than changing the OS window or desktop.
+
+`focusEmulation:true` is an explicit experiment: it temporarily uses `Emulation.setFocusEmulationEnabled` for the owned page, captures its renderer surface, and restores the prior setting. It changes page-visible focus/visibility and can affect application behavior, but does not raise the OS window or override dimensions. It is not a verified cure for cloaked-window capture. Cleanup failure is reported instead of claiming normal screenshot success.
+
+Timed-out native capture requests remain tracked until Edge settles them, the target closes, or the debugger detaches. A new capture of that target returns `CAPTURE_IN_PROGRESS` rather than stacking another request. Do not repeatedly retry a pending request. Making the paired window visible manually may allow it to finish; coordinated extension reload cancels the old debugger connection but invalidates existing agent handles.
+
+We deliberately do not fall back to `captureVisibleTab`, `fromSurface:false`, window raising, or clipped beyond-viewport capture. Chromium's Windows `fromSurface:false` path reads the host HWND with `PrintWindow`; tab-switch races can capture unrelated tab pixels. Clipped beyond-viewport capture can temporarily change internal view metrics/preferences and may not restore them promptly after a timeout. Neither is a transparent, target-isolated fallback.
+
+To activate the new capture code, reload the unpacked **Paired Browser Bridge** extension and reconnect Kilo's MCP. No new permissions, native-host registration, or broker restart is needed. Coordinate the reload with other agents because their old session/page handles become stale. These runtime reloads are not performed automatically.
+
+Primary implementation references: Chromium [Page handler](https://github.com/chromium/chromium/blob/main/content/browser/devtools/protocol/page_handler.cc), [Windows snapshot backend](https://github.com/chromium/chromium/blob/main/ui/snapshot/snapshot_win.cc), and [focus-emulation handler](https://github.com/chromium/chromium/blob/main/content/browser/devtools/protocol/emulation_handler.cc). New timeout/pending/emulation behavior is automated-test verified, not a guarantee for every cloaked window, minimized window, or site.
+
 `node src/cli.js --help` lists commands. `rpc <method> --json <object>` exposes the protocol for local tooling; it is not an unauthenticated endpoint.
 
 Examples of the expanded CLI:

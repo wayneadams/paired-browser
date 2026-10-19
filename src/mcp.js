@@ -5,7 +5,8 @@ import { z } from 'zod';
 import { rpc } from './transport.js';
 import { errorObject, fail } from './errors.js';
 import { prepareScreenshotPath, saveScreenshot } from './screenshots.js';
-const server = new McpServer({ name: 'paired-browser', version: '0.2.0' });
+import { requireCaptureOptions } from './capture-options.js';
+const server = new McpServer({ name: 'paired-browser', version: '0.2.1' });
 // This adapter has one workspace/session context. It cannot silently select another workspace.
 let activeSession = process.env.PAIRED_BROWSER_SESSION || null;
 let startingSession = null;
@@ -47,8 +48,9 @@ tool('browser_evaluate', 'Evaluate a JavaScript expression in this owned page/fr
 tool('browser_click', 'Click using synthetic DOM by default, or mode:cdp for measured browser mouse events. CDP needs active tab and top-frame coordinates; no hidden focus or retry.', { ...input, ...point, ...mods, mode: z.enum(['dom', 'cdp']).optional() }, async args => text(await action(args.mode === 'cdp' ? 'page.pointer_click' : 'page.click', args)));
 tool('browser_fill', 'Fill a CSS-selected input with framework-aware synthetic DOM events. Never blindly repeats input.', { ...framed, selector: z.string(), value: z.string() }, async args => text(await action('page.fill', args)));
 tool('browser_select', 'Select an option by value using synthetic DOM events.', { ...framed, selector: z.string(), value: z.string() }, async args => text(await action('page.select', args)));
-tool('browser_screenshot', 'Capture target-bound page PNG; never raise/restore/resize windows. Optional activate explicitly activates only this tab. Optional workspace path saves PNG without overwrite; image is still returned.', { ...page, path: z.string().min(1).optional(), activate: z.boolean().optional() }, async args => {
+tool('browser_screenshot', 'Capture target-bound page PNG; never raise/restore/resize windows. Optional activate explicitly activates only this tab. Capture timeout defaults to 20s. focusEmulation is an opt-in experiment that temporarily changes page-visible focus/visibility, not OS focus, and is not guaranteed on cloaked desktops. Optional workspace path saves PNG without overwrite; image is still returned.', { ...page, path: z.string().min(1).optional(), activate: z.boolean().optional().describe('Explicitly activate this TAB if input needs it. Never focuses its window or switches desktops.'), timeout: z.number().int().min(1).max(20000).optional(), focusEmulation: z.boolean().optional() }, async args => {
   const owner = await sessionId();
+  if(args.timeout!==undefined||args.focusEmulation===true)await requireCaptureOptions(owner,rpc);
   let target;
   if (args.path !== undefined) {
     const listing = await rpc('session.list');
@@ -56,14 +58,25 @@ tool('browser_screenshot', 'Capture target-bound page PNG; never raise/restore/r
     if (!session) fail('SESSION_MISSING', 'Screenshot session is no longer active.');
     target = await prepareScreenshotPath(args.path, session.workspace);
   }
-  const response = await action('page.screenshot', args);
+  let response;
+  try { response=await action('page.screenshot',args); }
+  catch(error){
+    if(['CAPTURE_UNAVAILABLE','CAPTURE_IN_PROGRESS','CAPTURE_RESTORE_FAILED'].includes(error.code)){
+      try {
+        const status=await rpc('doctor',{}, {timeout:3000});const session=status.sessions.find(s=>s.sessionId===owner);
+        const mapping=status.mappings.find(m=>m.bridgeId===session?.bridgeId&&m.windowId===session?.windowId);const native=status.windows.find(w=>String(w.hwnd)===mapping?.hwnd);
+        if(native)error.details={...(error.details||{}),nativeWindow:{cloaked:!!native.cloaked,minimized:!!native.iconic},...(native.cloaked?{desktopHint:'The paired Edge window is cloaked, usually because its Windows desktop is not being shown. Painting does not guarantee surface presentation; no desktop switch was performed.'}:{})};
+      }catch{ /* Preserve the original capture failure when diagnostics are unavailable. */ }
+    }
+    throw error;
+  }
   const image = response.result;
   if (target) {
     if (response.page.sessionId !== owner) fail('SESSION_CHANGED', 'Session changed during capture; no file was saved.');
     Object.assign(image, await saveScreenshot(image, target));
   }
   if (typeof image?.data !== 'string' || image.mimeType !== 'image/png') return text(response);
-  return { content: [{ type: 'text', text: JSON.stringify({ page: response.page, mimeType: image.mimeType, ...(target ? { savedPath: image.savedPath, bytesSaved: image.bytesSaved, width: image.width, height: image.height } : {}) }) }, { type: 'image', data: image.data, mimeType: image.mimeType }] };
+  return { content: [{ type: 'text', text: JSON.stringify({ page: response.page, mimeType: image.mimeType, ...(image.capture?{capture:image.capture}:{}), ...(target ? { savedPath: image.savedPath, bytesSaved: image.bytesSaved, width: image.width, height: image.height } : {}) }) }, { type: 'image', data: image.data, mimeType: image.mimeType }] };
 });
 tool('browser_close', 'Close an owned page. Borrowed pages are released without closing the user’s tab.', page, async args => text(await action('page.close', args)));
 tool('browser_pin', 'Preserve an owned deliverable tab when ending the session.', { ...page, pinned: z.boolean().optional() }, async args => text(await action('page.pin', args)));
