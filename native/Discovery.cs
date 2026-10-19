@@ -11,6 +11,15 @@ internal sealed record WindowRect(int Left, int Top, int Right, int Bottom);
 
 internal static class Discovery
 {
+    internal static WindowInfo GetForegroundEditor()
+    {
+        var foreground = GetForegroundWindow();
+        var hwnd = unchecked((ulong)foreground.ToInt64()).ToString(CultureInfo.InvariantCulture);
+        var window = GetWindows().SingleOrDefault(w => w.Hwnd == hwnd && w.Process.Equals("Code", StringComparison.OrdinalIgnoreCase));
+        if (window is null || GetForegroundWindow() != foreground)
+            throw new InvalidOperationException("Foreground window is not a stable eligible VS Code window. Invoke registration from that editor window.");
+        return window;
+    }
     internal static List<WindowInfo> GetWindows()
     {
         var initialized = CoInitializeEx(IntPtr.Zero, 2);
@@ -103,6 +112,7 @@ internal static class Discovery
     [DllImport("user32.dll", CharSet = CharSet.Unicode, EntryPoint = "GetWindowTextLengthW")]
     private static extern int GetWindowTextLength(IntPtr hwnd);
     [DllImport("user32.dll")] private static extern uint GetWindowThreadProcessId(IntPtr hwnd, out uint pid);
+    [DllImport("user32.dll")] private static extern IntPtr GetForegroundWindow();
     [DllImport("user32.dll")]
     [return: MarshalAs(UnmanagedType.Bool)] private static extern bool GetWindowRect(IntPtr hwnd, out Rect rect);
     [DllImport("user32.dll")]

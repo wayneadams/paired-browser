@@ -24,6 +24,11 @@ internal static class Program
                 await SelfTests.RunAsync();
                 return 0;
             }
+            if (args.Length == 1 && args[0] == "foreground-editor")
+            {
+                Console.WriteLine(JsonSerializer.Serialize(new { version = 1, window = Discovery.GetForegroundEditor() }, JsonOptions));
+                return 0;
+            }
             // Native messaging manifests cannot supply a subcommand. Edge launches the
             // executable with its extension origin first; explicit host mode is also useful.
             if (args.Length > 0 && (args[0] == "host" || args[0].StartsWith("chrome-extension://", StringComparison.Ordinal)))

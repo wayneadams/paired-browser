@@ -1,0 +1,22 @@
+{
+  "name": "paired-browser-context",
+  "displayName": "Paired Browser Context",
+  "description": "Explicitly register this VS Code window with the local paired Edge broker",
+  "version": "0.1.0",
+  "publisher": "wayneadams",
+  "license": "MIT",
+  "engines": { "vscode": "^1.95.0" },
+  "extensionKind": ["ui"],
+  "main": "./extension.cjs",
+  "activationEvents": ["onCommand:paired-browser.register"],
+  "contributes": {
+    "commands": [{ "command": "paired-browser.register", "title": "Paired Browser: Register This Editor Window" }],
+    "configuration": {
+      "title": "Paired Browser",
+      "properties": {
+        "paired-browser.repositoryPath": { "type": "string", "default": "", "description": "Local paired-browser repository path. Defaults to the current Windows user's workspace/paired-browser folder." },
+        "paired-browser.nodePath": { "type": "string", "default": "node", "description": "Local Node 22+ executable used for broker RPC." }
+      }
+    }
+  }
+}

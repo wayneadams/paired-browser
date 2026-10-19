@@ -22,7 +22,9 @@ Registration creates at most one owned inactive pairing page per window. If no n
 
 `doctor` returns native windows and bridge/mapping state without opening tabs or focusing windows.
 
-`session.start {workspace,editorHwnd?,profileId?,windowId?,label?}` selects a unique verified editor and registered Edge mapping on the same nonzero desktop GUID. Exact workspace-title matching is a bootstrap; explicit editor HWND resolves ambiguity. It never falls back to the last-focused browser. Sessions carry opaque handles and current native identities.
+`editor.register {workspace,editorHwnd,instanceId}` binds workspace identity to a currently verified native editor identity. The optional UI companion invokes native `foreground-editor` only from a user command with stable focused-window checks. `editor.unregister {instanceId}` removes it. Broker restart forgets registrations.
+
+`session.start {workspace,editorHwnd?,profileId?,windowId?,label?}` selects a unique verified editor and registered Edge mapping on the same nonzero desktop GUID. Exact workspace-title matching is a bootstrap; explicit editor HWND resolves ambiguity. Matching editor registrations take precedence, stale registrations fail closed, and duplicate live registrations require an explicit editor HWND. It never falls back to the last-focused browser. Sessions carry opaque handles and current native identities.
 
 `session.list` reports active sessions. `session.end {sessionId,cleanup?}` closes only nonpinned owned tabs when cleanup is requested. Broker restart invalidates handles; client disconnection does not close deliverables.
 

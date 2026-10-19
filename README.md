@@ -66,4 +66,10 @@ DOM input is synthetic. Snapshots are DOM approximations, not complete Playwrigh
 
 Token authentication protects the local control endpoint from unauthenticated clients. Same-user processes holding the token are trusted. This is not a sandbox against malicious software running as your Windows account.
 
+## Optional VS Code companion
+
+`companion/` is a local UI extension. Run **Paired Browser: Register This Editor Window** from the focused editor. It uses native `foreground-editor` discovery, verifies stable Code focus, registers the workspace and a random editor-instance ID, and supplies `PAIRED_BROWSER_WORKSPACE` / `PAIRED_BROWSER_EDITOR_HWND` to newly created integrated terminals.
+
+It does not change window titles or guess the foreground editor during agent tool calls. Broker registrations are memory-only; register again after a broker restart. Duplicate editor instances still require explicit instance context. The companion is optional and is not installed automatically.
+
 Protocol details are in `PROTOCOL.md`.

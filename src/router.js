@@ -25,6 +25,7 @@ export class Router {
     this.bridges = new Map();
     this.mappings = new Map();
     this.sessions = new Map();
+    this.editors = new Map();
     this.leases = new Map();
     this.queues = new Map();
   }
@@ -81,12 +82,22 @@ export class Router {
     return mapping;
   }
   async doctor() {
-    return { version: 1, windows: await this.discover(), bridges: [...this.bridges.values()].map(b => ({ bridgeId: b.bridgeId, profileId: b.profileId, epoch: b.epoch, inventoryAt: b.inventoryAt, windows: b.windows })), mappings: [...this.mappings.values()], sessions: this.listSessions() };
+    return { version: 1, windows: await this.discover(), editors: [...this.editors.values()], bridges: [...this.bridges.values()].map(b => ({ bridgeId: b.bridgeId, profileId: b.profileId, epoch: b.epoch, inventoryAt: b.inventoryAt, windows: b.windows })), mappings: [...this.mappings.values()], sessions: this.listSessions() };
+  }
+  workspaceKey(workspace) { return /^[a-zA-Z]:[\\/]/.test(workspace) ? path.win32.normalize(workspace).replace(/\\+$/, '').toLowerCase() : workspace; }
+  async registerEditor(params) {
+    if (typeof params.workspace !== 'string' || !params.workspace || typeof params.instanceId !== 'string' || !params.instanceId || typeof params.editorHwnd !== 'string') fail('INVALID_EDITOR_REGISTRATION', 'workspace, instanceId, and decimal editorHwnd are required.');
+    const editors = (await this.discover()).filter(w => eligible(w) && processIs(w, 'Code') && String(w.hwnd) === params.editorHwnd);
+    if (editors.length !== 1) fail('EDITOR_MISSING', 'Registration handle is not a unique eligible Code window.');
+    const record = { instanceId: params.instanceId, workspace: params.workspace, workspaceKey: this.workspaceKey(params.workspace), identity: identity(editors[0]), registeredAt: Date.now() };
+    this.editors.set(params.instanceId, record);
+    return record;
   }
   async start(params) {
     if (typeof params.workspace !== 'string' || !params.workspace.trim()) fail('WORKSPACE_REQUIRED', 'Provide the host editor workspace path.');
     const windows = await this.discover();
-    const editors = windows.filter(w => processIs(w, 'Code') && eligible(w) && (params.editorHwnd ? String(w.hwnd) === String(params.editorHwnd) : workspaceWindowMatches(w, params.workspace)));
+    const registered = [...this.editors.values()].filter(e => e.workspaceKey === this.workspaceKey(params.workspace));
+    const editors = windows.filter(w => processIs(w, 'Code') && eligible(w) && (params.editorHwnd ? String(w.hwnd) === String(params.editorHwnd) : registered.length ? registered.some(e => sameIdentity(w, e.identity)) : workspaceWindowMatches(w, params.workspace)));
     if (editors.length !== 1) fail(editors.length ? 'EDITOR_AMBIGUOUS' : 'EDITOR_MISSING', 'Could not select exactly one VS Code editor. Use doctor and pass editorHwnd explicitly.', { candidates: editors.map(w => ({ hwnd: w.hwnd, title: w.title })) });
     const editor = editors[0];
     const mappings = [...this.mappings.values()].filter(m => {
@@ -149,6 +160,8 @@ export class Router {
   }
   async request(method, params = {}) {
     if (method === 'doctor') return this.doctor();
+    if (method === 'editor.register') return this.registerEditor(params);
+    if (method === 'editor.unregister') { return { removed: this.editors.delete(params.instanceId) }; }
     if (method === 'session.start') return this.start(params);
     if (method === 'session.list') return { sessions: this.listSessions() };
     if (typeof params.sessionId !== 'string') fail('SESSION_REQUIRED', 'Provide a sessionId.');
