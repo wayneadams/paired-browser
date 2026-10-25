@@ -1,12 +1,12 @@
 # Paired Browser
 
-Local Windows tooling that routes agent browser work to the real Edge window on the calling VS Code window's virtual desktop.
+Local Windows tooling that routes agent browser work to the real Edge window on the calling VS Code window's virtual desktop. When that desktop has no paired Edge window, version 0.3 can launch one new Edge window there and continue.
 
-This repository contains the implemented native helper, broker, extension, CLI, and MCP server. Version 0.1 was installed and exercised in real Edge; version 0.2 adds richer interaction, forms, files, and navigation. Newly added capabilities need an updated broker and an unpacked-extension reload before live use. Tests distinguish real native/pipe/MCP execution from mocked browser APIs.
+This repository contains the implemented native helper, broker, extension, CLI, and MCP server. Version 0.1 was installed and exercised in real Edge; version 0.2 adds richer interaction, forms, files, and navigation; version 0.3 adds opt-out automatic Edge launch and pairing. Newly added capabilities need an updated broker and an unpacked-extension reload before live use. Tests distinguish real native/pipe/MCP execution from mocked browser APIs.
 
 ## Included
 
-- **Native C# helper:** enumerates Code/Edge top-level HWNDs, desktop GUIDs, PID/start-time identity, cloak state, and DPI-aware bounds. Reads without focusing, moving, or resizing windows. Bridges Edge native-message frames to the local broker.
+- **Native C# helper:** enumerates Code/Edge top-level HWNDs, desktop GUIDs, PID/start-time identity, cloak state, and DPI-aware bounds. Reads without focusing, moving, or resizing windows, and can launch one new Edge window only after verifying that the editor's desktop is active and has no Edge window. Bridges Edge native-message frames to the local broker.
 - **MV3 Edge extension:** explicit-window tab creation, direct native registration pages, DOM/CDP input, specialized forms, file assignment/chooser interception, scoped downloads, navigation, frames, state/network waits, virtualized lists, screenshots, console/network metadata, and chunked results.
 - **Shared Node broker:** authenticated Windows named pipe, explicit profile/window registration, fail-closed routing, session/page handles, exclusive tab leases, pinned deliverables, borrowed-tab protection, and mutation queues.
 - **CLI and MCP adapters:** use the same broker and session rules.
@@ -79,11 +79,38 @@ Uninstall the host registration:
 
 Then remove the unpacked extension in Edge and stop the broker. The script does not touch other extensions, user tabs, or global agent settings. `artifacts/native-host.json` and the user-local token file may be removed separately once nothing uses them.
 
-### Updating an existing installation to 0.2
+### Automatic Edge launch (0.3)
 
-The stable extension key and native host name are unchanged; no new ID copying or native-host registration is needed. Reload **Paired Browser Bridge** in `edge://extensions` and approve its new Downloads permission if Edge asks. Restart the broker only after checking that no agent operation is in flight, then reconnect Kilo's `paired-browser` MCP (or start a new Kilo session). Broker/extension reconnects invalidate old session/page handles without closing user tabs. Start new sessions rather than silently adopting old handles.
+When a session starts and no registered Edge window shares the VS Code desktop, the broker can launch **one new Edge window on that same desktop** and wait for the extension to pair it. The page operation that triggered session creation then continues normally.
 
-`doctor` now reports the extension version and advertised operations. A broker connected to an old extension returns `EXTENSION_RELOAD_REQUIRED` before issuing a new operation. Reload is explicit: this repository does not force it while another agent or user may be working.
+Auto-launch is enabled by default in the MCP adapter. Disable it with `PAIRED_BROWSER_AUTO_LAUNCH=0` or `session start --no-launch`. It uses the already-running Edge profile, or the profile named by `PAIRED_BROWSER_EDGE_PROFILE_DIRECTORY` / `--edge-profile`; it never creates a new browser profile or user-data directory. Edge applies the profile choice when it starts a browser process. If Edge is already running in a different profile, close that instance first; otherwise Edge may route the new window to the running profile and no bridge may pair.
+
+Safety boundaries:
+
+- It runs only for `session.start`, and only when exactly one eligible VS Code editor is selected and **zero** registered Edge windows share its desktop.
+- If an Edge window already exists on that desktop but is unpaired, it does not open a duplicate window. It returns `PAIR_MISSING` with the existing window details so you can activate its pairing page, reload the extension, or close it and retry.
+- It verifies that the editor desktop is currently active before launching. Windows places new windows on the active desktop and Paired Browser does not switch desktops. If the editor is on a hidden desktop, the error is `EDITOR_DESKTOP_NOT_ACTIVE`.
+- If Edge is already running only on another desktop, Windows may place the new window on Edge's existing desktop. The native helper detects the mismatch and returns `EDGE_DESKTOP_MISMATCH`; it does not move or close existing windows. Close or move Edge to the editor desktop, or retry when Edge is not running.
+- It never moves, resizes, restores, focuses, or closes an existing user window. Edge may foreground the newly created window as it would any new window.
+- The new window opens at `about:blank` and is paired by the extension. Its blank tab becomes an owned, non-pinned session page, so the session has a current page and cleanup closes it. A fallback can activate only that window's own pairing tab, never a user tab.
+- Pairing is bounded (default 15 seconds, `PAIRED_BROWSER_PAIRING_TIMEOUT_MS`). Edge-window discovery after the launch command has a separate 15-second cap (`PAIRED_BROWSER_LAUNCH_TIMEOUT_MS`, 1–30 s). On timeout no session is created; the error reports whether a bridge connected, whether the extension saw the new window, the launched HWND, and the profile hint. The new window is left open for inspection.
+- Concurrent session starts for the same desktop serialize, and the second start reuses the first mapping instead of launching twice.
+
+### Updating an existing installation to 0.3
+
+The extension key and native host name are unchanged. To enable automatic launch, build/replace the native helper, reload **Paired Browser Bridge** in `edge://extensions`, then restart the broker after checking that no agent operation is in flight, and reconnect Kilo's `paired-browser` MCP. Replacing `PairedBrowser.Native.exe` can fail while Edge keeps a native-host process running; close the relevant Edge windows or end that helper process first. Broker/extension reconnects invalidate old session/page handles without closing user tabs; start new sessions.
+
+If Edge must stay open, build the broker-side helper side by side and point only the broker at it. The already-registered native host can remain the old binary because it only forwards native-message frames; the new broker-side helper is used for discovery and `launch-edge`.
+
+```powershell
+dotnet build .\native\PairedBrowser.Native.csproj -c Release -o .\native\bin\Release\net9.0-windows\v0.3.0
+$env:PAIRED_BROWSER_NATIVE = (Resolve-Path .\native\bin\Release\net9.0-windows\v0.3.0\PairedBrowser.Native.exe)
+node .\src\cli.js broker
+```
+
+Reload the extension and reconnect the MCP in either case.
+
+The 0.3 extension advertises two internal operations, `internal_inventory` and `internal_pairing_activate`. They are broker-only and are not exposed as MCP tools or CLI methods. An older extension may still auto-pair in the common active-window case, but cannot be asked to refresh inventory or activate its own retained pairing page. `doctor` now also reports whether automatic launch is available, the launch and pairing timeouts, and the configured Edge profile directory.
 
 ## CLI workflow
 
@@ -101,6 +128,8 @@ node .\src\cli.js session end
 Every `open` creates a new session-owned tab. It does not replace the user's current page. `--foreground` means **activate the tab within its window**, not focus Edge or switch desktops. Reading and synthetic DOM operations normally use inactive tabs. For live screenshots, explicitly select the owned tab first as described below.
 
 Use `--editor-hwnd` when folder-title inference is ambiguous. `--profile` and `--window` disambiguate multiple eligible Edge windows on one desktop. `doctor` supplies the live IDs; do not hard-code yesterday's HWND.
+
+When no paired Edge window exists on the editor desktop, `session start` launches one by default. Use `--edge-profile "Profile 1"` when the bridge extension is loaded in a non-default Edge profile, or `--no-launch` to require an already-paired window. The launched window's blank tab is an owned session page; `open` still creates a separate page for the URL.
 
 ```powershell
 node .\src\cli.js session start --workspace "C:\Users\Administrator\workspace" --editor-hwnd $EditorHwnd --profile $ProfileId --window $WindowId
@@ -194,7 +223,7 @@ These assume `PAIRED_BROWSER_SESSION` is set as above. CDP input defaults to rej
 
 `config/kilo.example.json` is an example for this machine. Copy/merge the entry into the applicable Kilo config only when ready; no setup command edits it automatically. The broker must already be running. Existing Agent360 and `kilo-playwright` configuration is unchanged.
 
-The MCP adapter derives the host workspace from `PAIRED_BROWSER_WORKSPACE`, not an arbitrary worktree directory. Set that value per host workspace. For duplicate editor instances, also set `PAIRED_BROWSER_EDITOR_HWND`, or register the instance through the companion. Optional `PAIRED_BROWSER_PROFILE_ID` and `PAIRED_BROWSER_WINDOW_ID` disambiguate Edge candidates. Do not configure one fixed workspace globally and expect it to represent every VS Code window.
+The MCP adapter derives the host workspace from `PAIRED_BROWSER_WORKSPACE`, not an arbitrary worktree directory. Set that value per host workspace. For duplicate editor instances, also set `PAIRED_BROWSER_EDITOR_HWND`, or register the instance through the companion. Optional `PAIRED_BROWSER_PROFILE_ID` and `PAIRED_BROWSER_WINDOW_ID` disambiguate Edge candidates. `PAIRED_BROWSER_AUTO_LAUNCH=0` disables automatic Edge launch; `PAIRED_BROWSER_EDGE_PROFILE_DIRECTORY` selects the Edge profile directory (for example `Default` or `Profile 1`) whose extension should pair. `PAIRED_BROWSER_PAIRING_TIMEOUT_MS` and `PAIRED_BROWSER_LAUNCH_TIMEOUT_MS` belong to the broker process, not the MCP adapter, and are bounded to 1–60 and 1–30 seconds respectively. Do not configure one fixed workspace globally and expect it to represent every VS Code window.
 
 Available tools (45):
 
@@ -205,7 +234,7 @@ Available tools (45):
 - **Navigation:** `browser_navigate`, `browser_back`, `browser_reload`, `browser_list_frames`, `browser_select_frame`, `browser_wait`, `browser_wait_for_network`, `browser_extract_list`.
 - **Files:** `browser_upload_file`, `browser_drop_file`, `browser_download`, `browser_downloads`, `browser_download_status`.
 
-The first page operation creates one adapter session. Concurrent first calls share that creation. Stdio disconnection does not close deliverable tabs. Use `browser_session` with `action: "end"` to end explicitly. Restarting the broker invalidates all old handles and never adopts another agent's orphan tabs.
+The first page operation creates one adapter session. Concurrent first calls share that creation. Stdio disconnection does not close deliverable tabs. Use `browser_session` with `action: "end"` to end explicitly. Restarting the broker invalidates all old handles and never adopts another agent's orphan tabs. If a page call fails with `SESSION_MISSING` (the broker no longer knows the handle, so nothing was dispatched), the MCP adapter forgets the handle and creates one new session once. It does not retry `ROUTE_STALE`, extension timeouts, or other mutation outcomes whose effect may be unknown.
 
 ## Optional VS Code companion
 
@@ -219,7 +248,7 @@ The default repository path is the current user's `workspace\paired-browser`; ch
 
 - Identity: editor HWND + PID + process start time, current desktop GUID, profile identity, fresh bridge epoch, Edge HWND identity, explicit browser `windowId`, and opaque session/page handles.
 - Empty/nil GUIDs, helper windows, failed COM lookup, and unreadable process start time are not eligible. Cloaked windows remain eligible.
-- No global current/last-focused window fallback. Live-tab operations do not launch browser windows/profiles, switch desktops, restore, move, or resize windows. Only the explicit `browser_render_document` mode launches a disposable headless renderer; it does not use the real Edge profile or claim to capture live state.
+- No global current/last-focused window fallback. Live-tab operations do not switch desktops or move/resize/restore existing windows. `session.start` may launch **one new Edge window** on the editor's already-active desktop when no registered Edge window exists there and auto-launch is enabled; it does not launch a different profile or user-data directory. Only the explicit `browser_render_document` mode launches a disposable headless renderer; it does not use the real Edge profile or claim to capture live state.
 - Before and after dispatch, verify native route identity. The extension verifies the tab's actual containing window before and after tab actions. An in-flight user drag cannot be frozen; errors report that the effect may have occurred.
 - Duplicate window/tab inventory IDs and already-leased newly-created tab IDs are rejected. Mapping invalidation during native discovery prevents dispatch.
 - Session operations serialize; activation-sensitive operations serialize per window. Borrowed/owned pages have exclusive leases. No blind retries of mutations after timeout or disconnect.
@@ -241,9 +270,13 @@ Local token authentication protects the control endpoint from unauthenticated pi
 
 **Verified live for offscreen document rendering:** actual MCP image delivery and CLI PNG saving of two figures from a static HTML brief using headless Edge 154.0.4258.37, at a copied 1527 × 1523 CSS-pixel viewport and 1.25 device scale. The paired Edge window was cloaked before and after both renders. Its desktop, geometry, owned pages, and source URL/title/scroll/viewport were unchanged. Both PNGs were visually inspected. This does not establish cloaked live-tab screenshot success.
 
+**Verified live for automatic-launch placement (2026-10-25, extension 0.2.1):** `msedge.exe --new-window about:blank` launched from the active desktop created a new Edge window on the editor desktop (not cloaked) and the extension auto-paired it to the existing bridge in about six seconds without explicit activation. Closing that window removed its mapping. The 0.3 native helper also live-refused `EDGE_ALREADY_PRESENT`, `EDITOR_DESKTOP_NOT_ACTIVE`, and `EDITOR_MISSING` without launching, and passed 49 self-tests. Full broker auto-launch still requires the documented extension/broker restart, so it remains a live acceptance gate.
+
 **Previously verified in live Edge (0.1):** automatic mapping of four existing Edge windows, scoped MCP open/read/evaluate, synthetic form fill/select/click on an owned test page, a real PNG capture from a hidden tab, and cleanup leaving existing tabs/window geometry unchanged. A foreground-window change was observed during that run; its cause was not isolated, so complete focus neutrality is not claimed.
 
 **Not yet verified in live Edge (0.2):** newly added CDP input, chooser/file assignment, Downloads permission, advanced forms, frame targeting, waits, virtualized extraction, and popup claiming. Reload/permission approval and targeted live tests remain explicit gates. Automated mocks are not presented as live-site success.
+
+**Not yet verified live (0.3):** the complete broker `session.start` auto-launch flow with the 0.3 extension and restarted broker. Placement/auto-pairing, native precondition refusals, and the 49 native self-tests were verified separately; run the restart steps above before relying on it.
 
 The browser API primitives and Edge parent-window argument are documented, but an inactive extension tab may have no attached native view. The explicit active pairing page is the built-in fallback, not a claim that invisible registration always works.
 
@@ -262,5 +295,6 @@ Suggested manual acceptance:
 5. Reload the extension, restart the broker/Edge, and verify stale sessions cannot reuse another session's tabs.
 6. Borrow a user tab, pin a deliverable, end the session, and verify neither is closed.
 7. Check active-tab, focus, snapped bounds, and hidden screenshot behavior separately. No fully invisible input guarantee is made.
+8. On a desktop with no Edge window, run a first browser operation. Verify exactly one new Edge window appears on that desktop, pairs, and completes the operation; end the session and confirm the launch tab is closed. Repeat while the editor desktop is hidden and confirm `EDITOR_DESKTOP_NOT_ACTIVE` with no window launched.
 
 Protocol details are in `PROTOCOL.md`. Upstream research: [Edge native messaging](https://learn.microsoft.com/en-us/microsoft-edge/extensions/developer-guide/native-messaging), [Windows virtual desktop manager](https://learn.microsoft.com/en-us/windows/win32/api/shobjidl_core/nn-shobjidl_core-ivirtualdesktopmanager), [extension windows](https://developer.chrome.com/docs/extensions/reference/api/windows), and [debugger API](https://developer.chrome.com/docs/extensions/reference/api/debugger).

@@ -9,8 +9,8 @@ import { requireCaptureOptions } from './capture-options.js';
 import { renderOwnedDocument } from './document-renderer.js';
 export function parse(argv) {
   const options = {}, words = [];
-  const booleans = new Set(['background', 'foreground', 'no-cleanup', 'unpin', 'help', 'activate', 'ctrl', 'alt', 'shift', 'meta', 'clear', 'uncheck', 'hidden', 'focus-emulation', 'full-page']);
-  const valued = new Set(['session', 'page', 'workspace', 'editor-hwnd', 'profile', 'window', 'label', 'output', 'json', 'timeout', 'mode', 'frame', 'selector', 'text', 'text-gone', 'code', 'x', 'y', 'delta-x', 'delta-y', 'steps', 'container', 'max-rows', 'stable-rounds', 'scroll-step', 'event', 'since', 'ready-state', 'tab', 'filename']);
+  const booleans = new Set(['background', 'foreground', 'no-cleanup', 'no-launch', 'unpin', 'help', 'activate', 'ctrl', 'alt', 'shift', 'meta', 'clear', 'uncheck', 'hidden', 'focus-emulation', 'full-page']);
+  const valued = new Set(['session', 'page', 'workspace', 'editor-hwnd', 'profile', 'edge-profile', 'window', 'label', 'output', 'json', 'timeout', 'mode', 'frame', 'selector', 'text', 'text-gone', 'code', 'x', 'y', 'delta-x', 'delta-y', 'steps', 'container', 'max-rows', 'stable-rounds', 'scroll-step', 'event', 'since', 'ready-state', 'tab', 'filename']);
   for (let i = 0; i < argv.length; i++) {
     const arg = argv[i];
     if (!arg.startsWith('--')) { words.push(arg); continue; }
@@ -23,11 +23,11 @@ export function parse(argv) {
   }
   return { words, options };
 }
-const HELP = `Paired Browser — existing Edge, explicit workspace route
+const HELP = `Paired Browser — paired Edge or one-shot launch, explicit workspace route
 
   node src/cli.js broker
   node src/cli.js doctor
-  node src/cli.js session start --workspace <host-workspace> [--editor-hwnd <HWND>] [--profile <UUID>] [--window <ID>]
+  node src/cli.js session start --workspace <host-workspace> [--editor-hwnd <HWND>] [--profile <UUID>] [--window <ID>] [--edge-profile <name>] [--no-launch]
   node src/cli.js session list
   node src/cli.js session end --session <UUID> [--no-cleanup]
   node src/cli.js open <URL> --session <UUID> [--foreground]
@@ -94,7 +94,7 @@ export async function main(argv = process.argv.slice(2)) {
     case 'session':
       method = `session.${words[1]}`;
       if (!['start', 'list', 'end'].includes(words[1])) fail('INVALID_ARGUMENT', 'session requires start, list, or end.');
-      if (words[1] === 'start') params = { workspace: o.workspace || process.env.PAIRED_BROWSER_WORKSPACE || process.cwd(), ...((o['editor-hwnd'] || process.env.PAIRED_BROWSER_EDITOR_HWND) ? { editorHwnd: o['editor-hwnd'] || process.env.PAIRED_BROWSER_EDITOR_HWND } : {}), ...(o.profile ? { profileId: o.profile } : {}), ...(o.window ? { windowId: integer(o.window, 'window') } : {}), ...(o.label ? { label: o.label } : {}) };
+      if (words[1] === 'start') params = { workspace: o.workspace || process.env.PAIRED_BROWSER_WORKSPACE || process.cwd(), ...((o['editor-hwnd'] || process.env.PAIRED_BROWSER_EDITOR_HWND) ? { editorHwnd: o['editor-hwnd'] || process.env.PAIRED_BROWSER_EDITOR_HWND } : {}), ...(o.profile ? { profileId: o.profile } : {}), ...(o.window ? { windowId: integer(o.window, 'window') } : {}), ...(o.label ? { label: o.label } : {}), launch: !o['no-launch'], ...((o['edge-profile'] || process.env.PAIRED_BROWSER_EDGE_PROFILE_DIRECTORY) ? { edgeProfileDirectory: o['edge-profile'] || process.env.PAIRED_BROWSER_EDGE_PROFILE_DIRECTORY } : {}) };
       if (words[1] === 'end') params.cleanup = !o['no-cleanup'];
       break;
     case 'open': method = 'page.open'; params.url = words[1]; params.background = !o.foreground; break;

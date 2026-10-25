@@ -6,7 +6,7 @@ import { NAVIGATION_OPERATIONS, dispatchNavigation } from './navigation.mjs';
 import { FILE_OPERATIONS, dispatchFile } from './files.mjs';
 import { CaptureController } from './capture.mjs';
 const captures=new CaptureController();
-const capabilities = ['open', 'tabs', 'close', 'snapshot', 'evaluate', 'click', 'fill', 'select', 'screenshot', 'console', 'network', 'dialog', 'activate', ...INTERACTION_OPERATIONS, ...FORM_OPERATIONS, ...NAVIGATION_OPERATIONS, ...FILE_OPERATIONS];
+const capabilities = ['open', 'tabs', 'close', 'snapshot', 'evaluate', 'click', 'fill', 'select', 'screenshot', 'console', 'network', 'dialog', 'activate', ...INTERACTION_OPERATIONS, ...FORM_OPERATIONS, ...NAVIGATION_OPERATIONS, ...FILE_OPERATIONS, 'internal_inventory', 'internal_pairing_activate'];
 
 const epoch = crypto.randomUUID();
 const registrationUrl = chrome.runtime.getURL('registration.html');
@@ -305,10 +305,23 @@ export async function dispatch(command) {
   const current=()=>{budget(deadline);if(command.connectionCheck&&!command.connectionCheck())throw fault('BRIDGE_DISCONNECTED','Original command channel disconnected.');};
   const ctx=tabId=>context(windowId,tabId,deadline,command.connectionCheck);
   current();
+  if (operation === 'internal_inventory') { await inventory(); current(); return { ok: true }; }
   if (!Number.isInteger(windowId)) throw fault('INVALID_ARGUMENT', 'Explicit integer windowId is required.');
   const window = await withTimeout(chrome.windows.get(windowId),budget(deadline),'OPERATION_TIMEOUT');
   current();
   if (window.type !== 'normal') throw fault('ROUTE_STALE', 'Only normal browser windows are routed.');
+  if (operation === 'internal_pairing_activate') {
+    if (!Number.isInteger(args.tabId)) throw fault('INVALID_ARGUMENT', 'Explicit integer tabId is required.');
+    const record = registrations.get(windowId);
+    if (!record || record.tabId !== args.tabId) throw fault('REGISTRATION_NOT_FOUND', 'No matching pairing page is retained for this window.');
+    let tab;
+    try { tab = await withTimeout(chrome.tabs.get(record.tabId),budget(deadline),'OPERATION_TIMEOUT'); } catch { tab = undefined; }
+    if (!tab || tab.windowId !== windowId || tab.url !== `${registrationUrl}?nonce=${record.nonce}`) throw fault('REGISTRATION_NOT_FOUND', 'The pairing page moved or is no longer current.');
+    current();
+    await withTimeout(chrome.tabs.update(record.tabId, { active: true }),budget(deadline),'OPERATION_TIMEOUT');
+    chrome.runtime.sendMessage({ kind: 'registration.retry', tabId: record.tabId }).catch(() => {});
+    return { activated: true, windowId, tabId: record.tabId };
+  }
   if (operation === 'open') {
     if (!allowedUrl(args.url)) throw fault('URL_DENIED', 'Only HTTP(S), file, and about:blank URLs may be opened.');
     current(); const tab = await withTimeout(chrome.tabs.create({ windowId, url: args.url, active: args.background === false }),budget(deadline),'OPERATION_TIMEOUT');

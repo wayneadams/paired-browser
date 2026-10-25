@@ -7,7 +7,7 @@ import { errorObject, fail } from './errors.js';
 import { prepareScreenshotPath, saveScreenshot } from './screenshots.js';
 import { requireCaptureOptions } from './capture-options.js';
 import { renderOwnedDocument } from './document-renderer.js';
-const server = new McpServer({ name: 'paired-browser', version: '0.2.1' });
+const server = new McpServer({ name: 'paired-browser', version: '0.3.0' });
 // This adapter has one workspace/session context. It cannot silently select another workspace.
 let activeSession = process.env.PAIRED_BROWSER_SESSION || null;
 let startingSession = null;
@@ -27,21 +27,30 @@ async function sessionId() {
   if (activeSession) return activeSession;
   if (!startingSession) startingSession = (async () => {
     const workspace = process.env.PAIRED_BROWSER_WORKSPACE || process.cwd();
-    const params = { workspace, ...(process.env.PAIRED_BROWSER_EDITOR_HWND ? { editorHwnd: process.env.PAIRED_BROWSER_EDITOR_HWND } : {}), ...(process.env.PAIRED_BROWSER_PROFILE_ID ? { profileId: process.env.PAIRED_BROWSER_PROFILE_ID } : {}), ...(process.env.PAIRED_BROWSER_WINDOW_ID ? { windowId: Number(process.env.PAIRED_BROWSER_WINDOW_ID) } : {}) };
+    const params = { workspace, launch: process.env.PAIRED_BROWSER_AUTO_LAUNCH !== '0', ...(process.env.PAIRED_BROWSER_EDITOR_HWND ? { editorHwnd: process.env.PAIRED_BROWSER_EDITOR_HWND } : {}), ...(process.env.PAIRED_BROWSER_PROFILE_ID ? { profileId: process.env.PAIRED_BROWSER_PROFILE_ID } : {}), ...(process.env.PAIRED_BROWSER_WINDOW_ID ? { windowId: Number(process.env.PAIRED_BROWSER_WINDOW_ID) } : {}), ...(process.env.PAIRED_BROWSER_EDGE_PROFILE_DIRECTORY ? { edgeProfileDirectory: process.env.PAIRED_BROWSER_EDGE_PROFILE_DIRECTORY } : {}) };
     const result = await rpc('session.start', params);
     activeSession = result.sessionId;
     return activeSession;
   })().finally(() => { startingSession = null; });
   return startingSession;
 }
-async function action(method, args = {}) { return rpc(method, { ...args, sessionId: await sessionId() }); }
+async function action(method, args = {}) {
+  try { return await rpc(method, { ...args, sessionId: await sessionId() }); }
+  catch (error) {
+    // A broker restart forgets handles before anything is dispatched. Recreate once;
+    // do not retry ROUTE_STALE or mutation timeouts, whose outcome may be unknown.
+    if (error.code !== 'SESSION_MISSING') throw error;
+    activeSession = null;
+    return rpc(method, { ...args, sessionId: await sessionId() });
+  }
+}
 tool('browser_status', 'Read native editor/Edge desktop pairings and bridge registration. Does not open tabs or focus windows.', {}, async () => text(await rpc('doctor')), true);
-tool('browser_session', 'Show this adapter’s session, or end it. Missing/stale pairs fail closed; no browser is launched.', { action: z.enum(['current', 'end']), cleanup: z.boolean().optional() }, async args => {
+tool('browser_session', 'Show this adapter’s session, or end it. If no session exists yet, inspecting it may create one; creating a session can launch a new Edge window on the VS Code desktop when auto-launch is enabled.', { action: z.enum(['current', 'end']), cleanup: z.boolean().optional() }, async args => {
   if (args.action === 'current') return text({ sessionId: await sessionId(), ...(await rpc('session.list')) });
   if (!activeSession) return text({ ended: false, reason: 'No session created.' });
   const result = await rpc('session.end', { sessionId: activeSession, cleanup: args.cleanup !== false }); activeSession = null; return text(result);
 });
-tool('browser_open', 'Open a new owned tab in the verified paired Edge window. Background by default. Never focuses or resizes the window.', { url: z.string(), background: z.boolean().optional() }, async args => text(await action('page.open', args)));
+tool('browser_open', 'Open a new owned tab in the verified paired Edge window. If no paired Edge window exists on the VS Code desktop, auto-launch may open a new Edge window there first. Background by default. Never focuses or resizes an existing window.', { url: z.string(), background: z.boolean().optional() }, async args => text(await action('page.open', args)));
 tool('browser_tabs', 'List only this session’s owned and explicitly borrowed pages.', {}, async () => text(await action('page.list')), true);
 tool('browser_adopt', 'Explicitly borrow an existing tab in the paired window. Requires an exclusive lease. Borrowed tabs are never closed on cleanup.', { tabId: z.number().int() }, async args => text(await action('page.adopt', args)));
 tool('browser_snapshot', 'Read the owned page/frame DOM snapshot. No global active tab fallback.', framed, async args => text(await action('page.snapshot', args)), true);

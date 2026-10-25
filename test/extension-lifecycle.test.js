@@ -29,13 +29,23 @@ globalThis.chrome = {
     }
   },
   alarms: { create() {}, clear() {}, onAlarm: event() },
-  windows: { getAll: async () => [{ id: 2, type: 'normal', tabs: [...tabs.values()] }], onCreated: event(), onRemoved: event() },
+  windows: {
+    getAll: async () => [{ id: 2, type: 'normal', tabs: [...tabs.values()] }],
+    get: async id => ({ id, type: 'normal', tabs: [...tabs.values()] }),
+    onCreated: event(), onRemoved: event()
+  },
   tabs: {
     get: async id => { if (!tabs.has(id)) throw new Error('No tab'); return tabs.get(id); },
     create: async options => {
       const tab = { id: nextTab++, ...options };
       tabs.set(tab.id, tab);
       log.push({ kind: 'created', ...options, tabId: tab.id });
+      return tab;
+    },
+    update: async (id, options) => {
+      const tab = tabs.get(id); if (!tab) throw new Error('No tab');
+      Object.assign(tab, options);
+      log.push({ kind: 'updated', tabId: id, ...options });
       return tab;
     },
     remove: async id => { log.push({ kind: 'removed', tabId: id }); tabs.delete(id); },
@@ -49,6 +59,16 @@ await settle();
 function request(message, sender) {
   return new Promise(resolve => chrome.runtime.onMessage.listeners[0](message, sender, resolve));
 }
+async function command(id, windowId, operation, args = {}) {
+  const connection = connections.at(-1);
+  connection.onMessage.fire({ version: 1, kind: 'command', id, windowId, operation, args, deadline: Date.now() + 5000 });
+  for (let i = 0; i < 200; i++) {
+    const result = log.find(entry => entry.kind === 'result' && entry.id === id);
+    if (result) return result;
+    await settle();
+  }
+  throw new Error(`No result for ${operation}`);
+}
 
 test('hello and acknowledged inventory precede inactive explicit-window registration', () => {
   const created = log.findIndex(message => message.kind === 'created');
@@ -60,6 +80,27 @@ test('hello and acknowledged inventory precede inactive explicit-window registra
   const containing = log.findIndex(message => message.kind === 'inventory' && message.windows[0].tabs.length === 1);
   const ack = log.findIndex((message, index) => index > containing && message.kind === 'inventory.ack');
   assert.ok(retry > ack);
+});
+
+test('internal inventory refresh does not activate, adopt, or close tabs', async () => {
+  const before = [...tabs.keys()];
+  const result = await command('cmd-inventory', 2, 'internal_inventory', {});
+  assert.equal(result.error, undefined);
+  assert.deepEqual(result.result, { ok: true });
+  assert.deepEqual([...tabs.keys()], before);
+  assert.equal(log.some(message => message.kind === 'updated'), false);
+});
+
+test('internal pairing activation only targets the retained probe', async () => {
+  const probe = [...tabs.values()].find(tab => tab.url.includes('registration.html'));
+  assert.ok(probe);
+  const denied = await command('cmd-pairing-denied', 2, 'internal_pairing_activate', { tabId: probe.id + 1000 });
+  assert.equal(denied.error.code, 'REGISTRATION_NOT_FOUND');
+  const result = await command('cmd-pairing', 2, 'internal_pairing_activate', { tabId: probe.id });
+  assert.equal(result.error, undefined);
+  assert.deepEqual(result.result, { activated: true, windowId: 2, tabId: probe.id });
+  assert.equal(tabs.get(probe.id).active, true);
+  assert.ok(log.some(message => message.kind === 'registration.retry' && message.tabId === probe.id));
 });
 
 test('ordinary extension-page context validates nonce and current metadata without sender.tab', async () => {

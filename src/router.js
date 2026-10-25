@@ -9,6 +9,8 @@ const identity = w => ({ hwnd: String(w.hwnd), pid: w.pid, startTime: w.startTim
 const sameIdentity = (w, expected) => String(w.hwnd) === expected.hwnd && w.pid === expected.pid && !!w.startTime && w.startTime === expected.startTime;
 const eligible = w => w.className === 'Chrome_WidgetWin_1' && w.desktopHresult === 0 && w.desktopId && w.desktopId !== GUID_ZERO && !!w.title && !!w.startTime;
 const escapeRegex = text => text.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+const describeWindow = w => ({ hwnd: String(w.hwnd), pid: w.pid, title: w.title, desktopId: w.desktopId, cloaked: !!w.cloaked, iconic: !!w.iconic });
+const isRegistrationUrl = url => typeof url === 'string' && /^chrome-extension:\/\/[^/]+\/registration\.html\?nonce=/.test(url);
 export function workspaceWindowMatches(window, workspace) {
   const base = path.win32.basename(workspace.replace(/[\\/]+$/, ''));
   return processIs(window, 'Code') && eligible(window) && new RegExp(`(?:^| - )${escapeRegex(base)} - Visual Studio Code(?:$| \\[)`).test(window.title);
@@ -20,9 +22,14 @@ export function validateUrl(url) {
   return parsed.href;
 }
 export class Router {
-  constructor({ discover, commandTimeout = 30000 }) {
+  constructor({ discover, commandTimeout = 30000, launchEdge, autoLaunch = true, launchTimeout = 15000, pairingTimeout = 15000, edgeProfileDirectory } = {}) {
     this.discover = discover;
     this.commandTimeout = commandTimeout;
+    this.launchEdge = launchEdge;
+    this.autoLaunch = autoLaunch;
+    this.launchTimeout = Math.min(30000, Math.max(1000, Number.isInteger(launchTimeout) ? launchTimeout : 15000));
+    this.pairingTimeout = Math.min(60000, Math.max(1000, Number.isInteger(pairingTimeout) ? pairingTimeout : 15000));
+    this.edgeProfileDirectory = edgeProfileDirectory;
     this.bridges = new Map();
     this.mappings = new Map();
     this.sessions = new Map();
@@ -84,7 +91,7 @@ export class Router {
     return mapping;
   }
   async doctor() {
-    return { version: 1, windows: await this.discover(), editors: [...this.editors.values()], bridges: [...this.bridges.values()].map(b => ({ bridgeId: b.bridgeId, profileId: b.profileId, epoch: b.epoch, extensionVersion: b.extensionVersion, metadataVersion: b.metadataVersion, capabilities: [...b.capabilities], inventoryAt: b.inventoryAt, windows: b.windows })), mappings: [...this.mappings.values()], sessions: this.listSessions() };
+    return { version: 1, launch: { available: typeof this.launchEdge === 'function', automatic: this.autoLaunch, launchTimeoutMs: this.launchTimeout, pairingTimeoutMs: this.pairingTimeout, edgeProfileDirectory: this.edgeProfileDirectory || null }, windows: await this.discover(), editors: [...this.editors.values()], bridges: [...this.bridges.values()].map(b => ({ bridgeId: b.bridgeId, profileId: b.profileId, epoch: b.epoch, extensionVersion: b.extensionVersion, metadataVersion: b.metadataVersion, capabilities: [...b.capabilities], inventoryAt: b.inventoryAt, windows: b.windows })), mappings: [...this.mappings.values()], sessions: this.listSessions() };
   }
   workspaceKey(workspace) { return /^[a-zA-Z]:[\\/]/.test(workspace) ? path.win32.normalize(workspace).replace(/\\+$/, '').toLowerCase() : workspace; }
   async registerEditor(params) {
@@ -98,20 +105,161 @@ export class Router {
   async start(params) {
     if (typeof params.workspace !== 'string' || !params.workspace.trim()) fail('WORKSPACE_REQUIRED', 'Provide the host editor workspace path.');
     const windows = await this.discover();
+    const editor = this.selectEditor(params, windows);
+    let candidates = this.mappingCandidates(params, editor, windows);
+    let launched = null;
+
+    if (candidates.length === 0) {
+      const allowLaunch = params.launch !== false && params.launchIfMissing !== false && this.autoLaunch && typeof this.launchEdge === 'function';
+      const edgeOnDesktop = windows.filter(w => eligible(w) && processIs(w, 'msedge') && w.desktopId === editor.desktopId);
+      if (!allowLaunch) {
+        fail('PAIR_MISSING', 'No unique registered Edge window shares this editor desktop. Load the extension and pair its registration page; select profileId/windowId if necessary. Automatic Edge launch is disabled or unavailable.', {
+          candidates: [], edgeWindows: edgeOnDesktop.map(describeWindow), launchAvailable: false,
+          edgeProfileDirectory: this.edgeProfileDirectory || null,
+        });
+      }
+      if (edgeOnDesktop.length > 0) {
+        fail('PAIR_MISSING', 'An Edge window already shares this editor desktop, but it is not registered with the Paired Browser extension. Activate its pairing page, reload the extension, or close that window and retry automatic launch.', {
+          candidates: [], edgeWindows: edgeOnDesktop.map(describeWindow), launchAvailable: true, launched: false,
+        });
+      }
+      launched = await this.queued(`launch:${editor.desktopId}`, async () => {
+        const freshWindows = await this.discover();
+        const freshEditor = freshWindows.find(w => eligible(w) && processIs(w, 'Code') && sameIdentity(w, editor));
+        if (!freshEditor) fail('ROUTE_STALE', 'The VS Code editor changed identity before Edge was launched.');
+        if (freshEditor.desktopId !== editor.desktopId) fail('ROUTE_STALE', 'The VS Code editor moved to another desktop before Edge was launched.');
+        const current = this.mappingCandidates(params, freshEditor, freshWindows);
+        if (current.length > 1) fail('PAIR_AMBIGUOUS', 'Multiple registered Edge windows share this editor desktop. Select profileId/windowId instead of launching another window.', { candidates: current.map(m => ({ profileId: m.profileId, windowId: m.windowId, hwnd: m.hwnd })) });
+        if (current.length === 1) return { mapping: current[0], launch: null };
+        const alreadyThere = freshWindows.filter(w => eligible(w) && processIs(w, 'msedge') && w.desktopId === freshEditor.desktopId);
+        if (alreadyThere.length) fail('PAIR_MISSING', 'An Edge window appeared on this editor desktop before launch. It is not registered with the Paired Browser extension.', { edgeWindows: alreadyThere.map(describeWindow), launched: false });
+        const beforeWindowIds = this.inventoryKeys();
+        const launch = await this.launchEdge({
+          desktopId: freshEditor.desktopId,
+          editorHwnd: String(freshEditor.hwnd),
+          profileDirectory: params.edgeProfileDirectory || this.edgeProfileDirectory,
+          timeoutMs: Number.isInteger(params.launchTimeoutMs) ? params.launchTimeoutMs : this.launchTimeout,
+        });
+        const mapping = await this.awaitLaunchedMapping(freshEditor, launch, beforeWindowIds, params);
+        return { mapping, launch };
+      });
+      if (launched?.mapping) candidates = [launched.mapping];
+      else {
+        const after = await this.discover();
+        candidates = this.mappingCandidates(params, editor, after);
+      }
+    }
+    if (launched) {
+      const after = await this.discover();
+      const freshEditor = after.find(w => eligible(w) && processIs(w, 'Code') && sameIdentity(w, editor));
+      if (!freshEditor || freshEditor.desktopId !== editor.desktopId) fail('ROUTE_STALE', 'The VS Code editor changed or moved while Edge was being paired.');
+      candidates = this.mappingCandidates(params, freshEditor, after);
+    }
+    if (candidates.length !== 1) fail(candidates.length ? 'PAIR_AMBIGUOUS' : 'PAIR_MISSING', 'No unique registered Edge window shares this editor desktop after launch. Load the extension and pair its registration page; select profileId/windowId if necessary.', { candidates: candidates.map(m => ({ profileId: m.profileId, windowId: m.windowId, hwnd: m.hwnd })) });
+    const mapping = candidates[0];
+    const session = {
+      sessionId: randomUUID(), workspace: params.workspace,
+      label: params.label || path.win32.basename(params.workspace), editorHwnd: String(editor.hwnd),
+      editorIdentity: identity(editor), desktopId: editor.desktopId, profileId: mapping.profileId,
+      windowId: mapping.windowId, bridgeId: mapping.bridgeId, epoch: mapping.epoch,
+      edgeIdentity: mapping.identity, generation: randomUUID(), pages: new Map(), downloads: new Map(),
+      currentPageId: null,
+      ...(launched?.launch ? {
+        launch: {
+          hwnd: launched.launch.window.hwnd, windowId: mapping.windowId,
+          profileDirectory: launched.launch.profileDirectory || null,
+          url: launched.launch.url, launchedAt: new Date().toISOString(),
+        },
+      } : {}),
+    };
+    if (launched?.launch) this.adoptLaunchTab(session, launched.launch);
+    this.sessions.set(session.sessionId, session);
+    return this.publicSession(session);
+  }
+  selectEditor(params, windows) {
     const registered = [...this.editors.values()].filter(e => e.workspaceKey === this.workspaceKey(params.workspace));
     const editors = windows.filter(w => processIs(w, 'Code') && eligible(w) && (params.editorHwnd ? String(w.hwnd) === String(params.editorHwnd) : registered.length ? registered.some(e => sameIdentity(w, e.identity)) : workspaceWindowMatches(w, params.workspace)));
     if (editors.length !== 1) fail(editors.length ? 'EDITOR_AMBIGUOUS' : 'EDITOR_MISSING', 'Could not select exactly one VS Code editor. Use doctor and pass editorHwnd explicitly.', { candidates: editors.map(w => ({ hwnd: w.hwnd, title: w.title })) });
-    const editor = editors[0];
-    const mappings = [...this.mappings.values()].filter(m => {
+    return editors[0];
+  }
+  mappingCandidates(params, editor, windows) {
+    return [...this.mappings.values()].filter(m => {
       const edge = windows.find(w => eligible(w) && processIs(w, 'msedge') && sameIdentity(w, m.identity));
       const bridge = this.bridges.get(m.bridgeId);
       return edge?.desktopId === editor.desktopId && bridge?.epoch === m.epoch && bridge.windows.some(w => w.windowId === m.windowId) && (!params.profileId || m.profileId === params.profileId) && (params.windowId === undefined || m.windowId === params.windowId);
     });
-    if (mappings.length !== 1) fail(mappings.length ? 'PAIR_AMBIGUOUS' : 'PAIR_MISSING', 'No unique registered Edge window shares this editor desktop. Load the extension and pair its registration page; select profileId/windowId if necessary.', { candidates: mappings.map(m => ({ profileId: m.profileId, windowId: m.windowId, hwnd: m.hwnd })) });
-    const mapping = mappings[0];
-    const session = { sessionId: randomUUID(), workspace: params.workspace, label: params.label || path.win32.basename(params.workspace), editorHwnd: String(editor.hwnd), editorIdentity: identity(editor), desktopId: editor.desktopId, profileId: mapping.profileId, windowId: mapping.windowId, bridgeId: mapping.bridgeId, epoch: mapping.epoch, edgeIdentity: mapping.identity, generation: randomUUID(), pages: new Map(), downloads: new Map(), currentPageId: null };
-    this.sessions.set(session.sessionId, session);
-    return this.publicSession(session);
+  }
+  inventoryKeys() {
+    const keys = new Set();
+    for (const bridge of this.bridges.values()) for (const window of bridge.windows) keys.add(`${bridge.bridgeId}:${window.windowId}`);
+    return keys;
+  }
+  async awaitLaunchedMapping(editor, launch, beforeWindowIds, params) {
+    const launched = launch?.window;
+    if (!launched || typeof launched.hwnd !== 'string') fail('EDGE_LAUNCH_FAILED', 'The launcher did not return a new Edge window identity.');
+    const timeout = Math.min(60000, Math.max(1000, Number.isInteger(params.pairingTimeoutMs) ? params.pairingTimeoutMs : this.pairingTimeout));
+    const deadline = Date.now() + timeout;
+    let lastInventoryAt = 0, lastActivationAt = 0, lastInventory = null, lastError = null;
+    while (Date.now() < deadline) {
+      const matches = [...this.mappings.values()].filter(m => {
+        const bridge = this.bridges.get(m.bridgeId);
+        return bridge && bridge.epoch === m.epoch && sameIdentity(launched, m.identity) && bridge.windows.some(w => w.windowId === m.windowId);
+      });
+      if (matches.length === 1) return matches[0];
+      if (matches.length > 1) fail('PAIR_AMBIGUOUS', 'The launched Edge window produced multiple native mappings.', { candidates: matches.map(m => ({ profileId: m.profileId, windowId: m.windowId, hwnd: m.hwnd })) });
+
+      // Ask a connected extension to refresh inventory. This command never activates or adopts a user tab.
+      if (Date.now() - lastInventoryAt > 1000) {
+        lastInventoryAt = Date.now();
+        for (const bridge of this.bridges.values()) {
+          if (!bridge.capabilities.has('internal_inventory')) continue;
+          try { await bridge.dispatch(0, 'internal_inventory', {}); } catch (error) { lastError = error.message; }
+        }
+      }
+      lastInventory = this.findLaunchedWindow(launch, beforeWindowIds);
+      if (lastInventory && Date.now() - lastActivationAt > 2000) {
+        lastActivationAt = Date.now();
+        const bridge = this.bridges.get(lastInventory.bridgeId);
+        const registration = lastInventory.tabs.find(t => isRegistrationUrl(t.url));
+        if (bridge?.capabilities.has('internal_pairing_activate') && registration) {
+          try { await bridge.dispatch(lastInventory.windowId, 'internal_pairing_activate', { tabId: registration.tabId }); } catch (error) { lastError = error.message; }
+        }
+      }
+      const native = (await this.discover().catch(() => [])).find(w => eligible(w) && processIs(w, 'msedge') && sameIdentity(w, launched));
+      if (!native) fail('EDGE_WINDOW_CLOSED', 'The launched Edge window closed before the extension registered it.', { launched: describeWindow(launched), ...(lastError ? { lastError } : {}) });
+      if (native.desktopId !== editor.desktopId) fail('EDGE_DESKTOP_MISMATCH', 'The launched Edge window left the VS Code desktop before pairing. No window will be moved automatically.', { launched: describeWindow(launched), desktopId: native.desktopId });
+      await new Promise(resolve => setTimeout(resolve, 250));
+    }
+    fail('PAIR_LAUNCH_TIMEOUT', 'Edge was launched but the extension did not finish pairing before the timeout.', {
+      launched: describeWindow(launched), extensionBridgeConnected: this.bridges.size > 0,
+      extensionSupportsPairing: [...this.bridges.values()].some(b => b.capabilities.has('internal_pairing_activate')),
+      newWindowVisibleToExtension: !!lastInventory,
+      newWindows: [...this.bridges.values()].flatMap(b => b.windows.filter(w => !beforeWindowIds.has(`${b.bridgeId}:${w.windowId}`)).map(w => ({ bridgeId: b.bridgeId, windowId: w.windowId, tabs: w.tabs.map(t => ({ tabId: t.tabId, url: t.url, active: t.active })) }))),
+      hint: 'Confirm the Paired Browser Bridge extension is loaded in the launched Edge profile. Set PAIRED_BROWSER_EDGE_PROFILE_DIRECTORY or --edge-profile if the extension lives in a non-default profile.',
+      ...(lastError ? { lastError } : {}),
+    });
+  }
+  findLaunchedWindow(launch, beforeWindowIds) {
+    const fresh = [];
+    for (const bridge of this.bridges.values()) for (const window of bridge.windows) if (!beforeWindowIds.has(`${bridge.bridgeId}:${window.windowId}`)) fresh.push({ bridgeId: bridge.bridgeId, ...window });
+    if (fresh.length === 0) return null;
+    const scored = fresh.map(window => ({
+      window,
+      score: (window.tabs.some(t => t.url === launch.url) ? 2 : 0) + (window.tabs.some(t => isRegistrationUrl(t.url)) ? 4 : 0),
+    })).sort((a, b) => b.score - a.score);
+    if (scored[0].score === 0) return null;
+    if (scored.length > 1 && scored[0].score === scored[1].score) return null;
+    return scored[0].window;
+  }
+  adoptLaunchTab(session, launch) {
+    const bridge = this.bridges.get(session.bridgeId);
+    const window = bridge?.windows.find(w => w.windowId === session.windowId);
+    const tab = window?.tabs.find(t => t.url === launch.url) || window?.tabs.find(t => t.url === 'about:blank' && t.active);
+    if (!tab || this.leases.has(this.leaseKey(session, tab.tabId))) return;
+    const page = { pageId: randomUUID(), tabId: tab.tabId, url: tab.url, title: tab.title || '', pinned: false, borrowed: false, launch: true };
+    session.pages.set(page.pageId, page);
+    session.currentPageId = page.pageId;
+    this.leases.set(this.leaseKey(session, tab.tabId), session.sessionId);
   }
   publicSession(session) { const { pages, downloads, editorIdentity, edgeIdentity, ...publicFields } = session; return { ...publicFields, pageCount: pages.size, downloadCount: downloads.size }; }
   listSessions() { return [...this.sessions.values()].map(s => this.publicSession(s)); }

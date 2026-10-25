@@ -1,6 +1,6 @@
 {
   "name": "paired-browser",
-  "version": "0.2.1",
+  "version": "0.3.0",
   "private": true,
   "description": "Workspace-paired Edge routing with shared MCP and CLI sessions",
   "type": "module",

@@ -20,6 +20,35 @@ internal static class Discovery
             throw new InvalidOperationException("Foreground window is not a stable eligible VS Code window. Invoke registration from that editor window.");
         return window;
     }
+    internal static bool IsWindowOnCurrentVirtualDesktop(string hwnd)
+    {
+        var initialized = CoInitializeEx(IntPtr.Zero, 2);
+        if (initialized < 0 && initialized != unchecked((int)0x80010106))
+            Marshal.ThrowExceptionForHR(initialized);
+        IVirtualDesktopManager? manager = null;
+        try
+        {
+            var clsid = new Guid("aa509086-5ca9-4c25-8f95-589d3c07b48a");
+            var iid = typeof(IVirtualDesktopManager).GUID;
+            Marshal.ThrowExceptionForHR(CoCreateInstance(ref clsid, IntPtr.Zero, 1, ref iid, out manager));
+            var hr = manager.IsWindowOnCurrentVirtualDesktop(ParseHwnd(hwnd), out var onCurrent);
+            if (hr < 0) Marshal.ThrowExceptionForHR(hr);
+            return onCurrent;
+        }
+        finally
+        {
+            if (manager is not null) Marshal.FinalReleaseComObject(manager);
+            if (initialized >= 0) CoUninitialize();
+        }
+    }
+
+    internal static IntPtr ParseHwnd(string hwnd)
+    {
+        if (!ulong.TryParse(hwnd, NumberStyles.None, CultureInfo.InvariantCulture, out var value) || value == 0)
+            throw new ArgumentException("HWND must be a nonzero decimal string.");
+        return new IntPtr(unchecked((long)value));
+    }
+
     internal static List<WindowInfo> GetWindows()
     {
         var initialized = CoInitializeEx(IntPtr.Zero, 2);

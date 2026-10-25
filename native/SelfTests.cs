@@ -54,6 +54,23 @@ internal static class SelfTests
         Check(HostSettings.NormalizePipeName(@"\\.\pipe\paired-browser-test") == "paired-browser-test", "full pipe path normalization");
         Check(HostSettings.NormalizePipeName("paired-browser-test") == "paired-browser-test", "bare pipe name");
         await Reject<ArgumentException>(() => Task.FromResult(HostSettings.NormalizePipeName(@"\\remote\pipe\test")), "remote pipe rejected");
+        var launchOptions = LaunchEdgeOptions.Parse(new[]
+        {
+            "--desktop=11111111-1111-1111-1111-111111111111", "--editor-hwnd=123",
+            "--profile-directory=Profile 1", "--url=about:blank", "--timeout-ms=5000"
+        });
+        Check(launchOptions.DesktopId == "11111111-1111-1111-1111-111111111111" &&
+              launchOptions.ProfileDirectory == "Profile 1" && launchOptions.TimeoutMs == 5000 &&
+              launchOptions.Url == "about:blank", "launch-edge option parsing");
+        await Reject<ArgumentException>(() => Task.FromResult(LaunchEdgeOptions.Parse(new[]
+            { "--desktop=not-a-guid", "--editor-hwnd=123" })), "launch-edge invalid desktop");
+        await Reject<ArgumentException>(() => Task.FromResult(LaunchEdgeOptions.Parse(new[]
+            { "--desktop=11111111-1111-1111-1111-111111111111", "--editor-hwnd=123", "--profile-directory=..\\escape" })), "launch-edge profile traversal rejected");
+        await Reject<ArgumentException>(() => Task.FromResult(LaunchEdgeOptions.Parse(new[]
+            { "--desktop=11111111-1111-1111-1111-111111111111", "--editor-hwnd=123", "--url=javascript:alert(1)" })), "launch-edge URL scheme rejected");
+        await Reject<ArgumentException>(() => Task.FromResult(LaunchEdgeOptions.Parse(new[]
+            { "--desktop=11111111-1111-1111-1111-111111111111", "--editor-hwnd=123", "--timeout-ms=0" })), "launch-edge timeout bound");
+        Check(File.Exists(Launcher.FindEdgeExecutable(null)), "Edge executable discovery");
         var lines = new Transport.LineReader(new MemoryStream(Transport.Utf8.GetBytes("{\"a\":1}\r\n{\"b\":2}\n")));
         Check(Transport.Utf8.GetString((await lines.ReadAsync())!) == "{\"a\":1}", "CRLF broker input");
         Check(Transport.Utf8.GetString((await lines.ReadAsync())!) == "{\"b\":2}", "buffered consecutive lines");

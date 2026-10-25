@@ -2,12 +2,28 @@ import net from 'node:net';
 import { randomUUID } from 'node:crypto';
 import { Router } from './router.js';
 import { discoverWindows } from './native.js';
+import { launchEdgeWindow } from './launcher.js';
 import { authorized, createState, persistState } from './config.js';
 import { attachJsonLines, sendJson, MAX_LINE_BYTES } from './transport.js';
 import { BrowserError, errorObject } from './errors.js';
+function pairingTimeout(env = process.env) {
+  const value = Number(env.PAIRED_BROWSER_PAIRING_TIMEOUT_MS);
+  return Number.isInteger(value) && value >= 1000 && value <= 60000 ? value : 15000;
+}
+function launchTimeout(env = process.env) {
+  const value = Number(env.PAIRED_BROWSER_LAUNCH_TIMEOUT_MS);
+  return Number.isInteger(value) && value >= 1000 && value <= 30000 ? value : 15000;
+}
 export async function startBroker(options = {}) {
   const state = options.state || await createState(process.env, false);
-  const router = options.router || new Router({ discover: options.discover || discoverWindows });
+  const router = options.router || new Router({
+    discover: options.discover || discoverWindows,
+    launchEdge: options.launchEdge || launchEdgeWindow,
+    autoLaunch: options.autoLaunch ?? process.env.PAIRED_BROWSER_AUTO_LAUNCH !== '0',
+    launchTimeout: options.launchTimeout ?? launchTimeout(),
+    pairingTimeout: options.pairingTimeout ?? pairingTimeout(),
+    edgeProfileDirectory: options.edgeProfileDirectory ?? process.env.PAIRED_BROWSER_EDGE_PROFILE_DIRECTORY,
+  });
   const clients = new Set();
   const server = net.createServer(socket => {
     clients.add(socket);

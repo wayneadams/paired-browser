@@ -1,5 +1,6 @@
 using System.Globalization;
 using System.Text.Json;
+using System.Text.Json.Serialization;
 
 namespace PairedBrowser.Native;
 
@@ -10,6 +11,12 @@ internal static class Program
         PropertyNamingPolicy = JsonNamingPolicy.CamelCase
     };
 
+    private static readonly JsonSerializerOptions LaunchJsonOptions = new()
+    {
+        PropertyNamingPolicy = JsonNamingPolicy.CamelCase,
+        DefaultIgnoreCondition = JsonIgnoreCondition.WhenWritingNull
+    };
+
     public static async Task<int> Main(string[] args)
     {
         try
@@ -17,6 +24,13 @@ internal static class Program
             if (args.Length == 1 && args[0] == "discover")
             {
                 Console.WriteLine(JsonSerializer.Serialize(new { version = 1, windows = Discovery.GetWindows() }, JsonOptions));
+                return 0;
+            }
+            if (args.Length > 0 && args[0] == "launch-edge")
+            {
+                var options = LaunchEdgeOptions.Parse(args.Skip(1).ToArray());
+                var launched = Launcher.Launch(options);
+                Console.WriteLine(JsonSerializer.Serialize(launched, LaunchJsonOptions));
                 return 0;
             }
             if (args.Length == 1 && args[0] == "self-test")
@@ -38,7 +52,7 @@ internal static class Program
                 await Transport.RunHostAsync(Console.OpenStandardInput(), Console.OpenStandardOutput(), launch, settings);
                 return 0;
             }
-            throw new ArgumentException("Usage: PairedBrowser.Native discover | self-test | host chrome-extension://<id>/ --parent-window=<decimal>");
+            throw new ArgumentException("Usage: PairedBrowser.Native discover | launch-edge --desktop=<guid> --editor-hwnd=<hwnd> [--profile-directory=<name>] [--url=<url>] [--timeout-ms=<ms>] | self-test | host chrome-extension://<id>/ --parent-window=<decimal>");
         }
         catch (Exception exception)
         {
