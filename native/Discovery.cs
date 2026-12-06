@@ -20,6 +20,10 @@ internal static class Discovery
             throw new InvalidOperationException("Foreground window is not a stable eligible VS Code window. Invoke registration from that editor window.");
         return window;
     }
+    // Agents run inside a VS Code window or the Claude desktop app.
+    internal static bool IsHostProcess(string processName) =>
+        processName.Equals("Code", StringComparison.OrdinalIgnoreCase) || processName.Equals("claude", StringComparison.OrdinalIgnoreCase);
+
     internal static bool IsWindowOnCurrentVirtualDesktop(string hwnd)
     {
         var initialized = CoInitializeEx(IntPtr.Zero, 2);
@@ -80,7 +84,7 @@ internal static class Discovery
                 {
                     using var process = Process.GetProcessById(checked((int)pid));
                     processName = process.ProcessName;
-                    if (!processName.Equals("Code", StringComparison.OrdinalIgnoreCase) && !processName.Equals("msedge", StringComparison.OrdinalIgnoreCase))
+                    if (!IsHostProcess(processName) && !processName.Equals("msedge", StringComparison.OrdinalIgnoreCase))
                         return true;
                     try { startTime = process.StartTime.ToUniversalTime().ToString("O", CultureInfo.InvariantCulture); }
                     catch (Exception e) when (e is System.ComponentModel.Win32Exception or InvalidOperationException or NotSupportedException) { }

@@ -3,8 +3,10 @@ import { randomUUID } from 'node:crypto';
 import { fail } from './errors.js';
 import { PAGE_OPERATIONS, LEGACY_OPERATIONS, ACTIVE_INPUT_OPERATIONS } from './capabilities.js';
 import { validateUploadFiles, validateDownloadFilename } from './file-policy.js';
+import { claudeSessionTitle } from './claude-desktop.js';
 const GUID_ZERO = '00000000-0000-0000-0000-000000000000';
 const processIs = (w, name) => w.process?.toLowerCase() === name.toLowerCase();
+const isHost = w => processIs(w, 'Code') || processIs(w, 'claude');
 const identity = w => ({ hwnd: String(w.hwnd), pid: w.pid, startTime: w.startTime });
 const sameIdentity = (w, expected) => String(w.hwnd) === expected.hwnd && w.pid === expected.pid && !!w.startTime && w.startTime === expected.startTime;
 const eligible = w => w.className === 'Chrome_WidgetWin_1' && w.desktopHresult === 0 && w.desktopId && w.desktopId !== GUID_ZERO && !!w.title && !!w.startTime;
@@ -105,7 +107,7 @@ export class Router {
   async start(params) {
     if (typeof params.workspace !== 'string' || !params.workspace.trim()) fail('WORKSPACE_REQUIRED', 'Provide the host editor workspace path.');
     const windows = await this.discover();
-    const editor = this.selectEditor(params, windows);
+    const editor = await this.selectEditor(params, windows);
     let candidates = this.mappingCandidates(params, editor, windows);
     let launched = null;
 
@@ -125,7 +127,7 @@ export class Router {
       }
       launched = await this.queued(`launch:${editor.desktopId}`, async () => {
         const freshWindows = await this.discover();
-        const freshEditor = freshWindows.find(w => eligible(w) && processIs(w, 'Code') && sameIdentity(w, editor));
+        const freshEditor = freshWindows.find(w => eligible(w) && isHost(w) && sameIdentity(w, editor));
         if (!freshEditor) fail('ROUTE_STALE', 'The VS Code editor changed identity before Edge was launched.');
         if (freshEditor.desktopId !== editor.desktopId) fail('ROUTE_STALE', 'The VS Code editor moved to another desktop before Edge was launched.');
         const current = this.mappingCandidates(params, freshEditor, freshWindows);
@@ -151,7 +153,7 @@ export class Router {
     }
     if (launched) {
       const after = await this.discover();
-      const freshEditor = after.find(w => eligible(w) && processIs(w, 'Code') && sameIdentity(w, editor));
+      const freshEditor = after.find(w => eligible(w) && isHost(w) && sameIdentity(w, editor));
       if (!freshEditor || freshEditor.desktopId !== editor.desktopId) fail('ROUTE_STALE', 'The VS Code editor changed or moved while Edge was being paired.');
       candidates = this.mappingCandidates(params, freshEditor, after);
     }
@@ -163,7 +165,7 @@ export class Router {
       editorIdentity: identity(editor), desktopId: editor.desktopId, profileId: mapping.profileId,
       windowId: mapping.windowId, bridgeId: mapping.bridgeId, epoch: mapping.epoch,
       edgeIdentity: mapping.identity, generation: randomUUID(), pages: new Map(), downloads: new Map(),
-      currentPageId: null,
+      currentPageId: null, claude: params.claude,
       ...(launched?.launch ? {
         launch: {
           hwnd: launched.launch.window.hwnd, windowId: mapping.windowId,
@@ -176,11 +178,21 @@ export class Router {
     this.sessions.set(session.sessionId, session);
     return this.publicSession(session);
   }
-  selectEditor(params, windows) {
+  async selectEditor(params, windows) {
+    if (params.claude && !params.editorHwnd) return this.selectClaudeWindow(params.claude, windows);
     const registered = [...this.editors.values()].filter(e => e.workspaceKey === this.workspaceKey(params.workspace));
     const editors = windows.filter(w => processIs(w, 'Code') && eligible(w) && (params.editorHwnd ? String(w.hwnd) === String(params.editorHwnd) : registered.length ? registered.some(e => sameIdentity(w, e.identity)) : workspaceWindowMatches(w, params.workspace)));
     if (editors.length !== 1) fail(editors.length ? 'EDITOR_AMBIGUOUS' : 'EDITOR_MISSING', 'Could not select exactly one VS Code editor. Use doctor and pass editorHwnd explicitly.', { candidates: editors.map(w => ({ hwnd: w.hwnd, title: w.title })) });
     return editors[0];
+  }
+  // A popped-out session has a window named after it. Every other session is in the main window, named "Claude".
+  async selectClaudeWindow(claude, windows) {
+    const title = await claudeSessionTitle(claude);
+    const open = windows.filter(w => processIs(w, 'claude') && eligible(w));
+    const popout = open.filter(w => w.title === title);
+    const matches = popout.length ? popout : open.filter(w => w.title === 'Claude');
+    if (matches.length !== 1) fail(matches.length ? 'EDITOR_AMBIGUOUS' : 'EDITOR_MISSING', 'Could not select exactly one Claude desktop window for this session.', { sessionTitle: title, candidates: open.map(describeWindow) });
+    return matches[0];
   }
   mappingCandidates(params, editor, windows) {
     return [...this.mappings.values()].filter(m => {
@@ -261,7 +273,7 @@ export class Router {
     session.currentPageId = page.pageId;
     this.leases.set(this.leaseKey(session, tab.tabId), session.sessionId);
   }
-  publicSession(session) { const { pages, downloads, editorIdentity, edgeIdentity, ...publicFields } = session; return { ...publicFields, pageCount: pages.size, downloadCount: downloads.size }; }
+  publicSession(session) { const { pages, downloads, editorIdentity, edgeIdentity, claude, ...publicFields } = session; return { ...publicFields, pageCount: pages.size, downloadCount: downloads.size }; }
   listSessions() { return [...this.sessions.values()].map(s => this.publicSession(s)); }
   session(id) { const s = this.sessions.get(id); if (!s) fail('SESSION_MISSING', 'Unknown session handle.'); return s; }
   async verify(session) {
@@ -270,7 +282,8 @@ export class Router {
     const mapping = this.mappings.get(`${session.bridgeId}:${session.windowId}`);
     if (!mapping || mapping.hwnd !== session.edgeIdentity.hwnd) fail('ROUTE_STALE', 'The original Edge mapping is no longer valid.');
     const windows = await this.discover();
-    const editor = windows.find(w => eligible(w) && processIs(w, 'Code') && sameIdentity(w, session.editorIdentity));
+    // Claude sessions can pop out into another window, so look the window up again instead of holding on to the first one.
+    const editor = session.claude ? await this.selectClaudeWindow(session.claude, windows) : windows.find(w => eligible(w) && isHost(w) && sameIdentity(w, session.editorIdentity));
     const edge = windows.find(w => eligible(w) && processIs(w, 'msedge') && sameIdentity(w, session.edgeIdentity));
     if (!editor || !edge || editor.desktopId !== session.desktopId || edge.desktopId !== session.desktopId) fail('ROUTE_STALE', 'Editor or Edge identity/desktop changed. No window will be moved automatically.');
     if (this.bridges.get(session.bridgeId) !== bridge || this.mappings.get(`${session.bridgeId}:${session.windowId}`) !== mapping || !bridge.windows.some(w => w.windowId === session.windowId)) fail('ROUTE_STALE', 'Bridge mapping or window inventory changed during route validation.');

@@ -7,10 +7,13 @@ import { errorObject, fail } from './errors.js';
 import { prepareScreenshotPath, saveScreenshot } from './screenshots.js';
 import { requireCaptureOptions } from './capture-options.js';
 import { renderOwnedDocument } from './document-renderer.js';
+import { reloadOwnedExtension } from './extension-reload.js';
+import { claudeSession } from './claude-desktop.js';
 const server = new McpServer({ name: 'paired-browser', version: '0.3.0' });
 // This adapter has one workspace/session context. It cannot silently select another workspace.
 let activeSession = process.env.PAIRED_BROWSER_SESSION || null;
 let startingSession = null;
+const claude = claudeSession();
 const page = { pageId: z.string().optional().describe('Opaque page handle. Omit to use this session’s current owned page.') };
 const framed = { ...page, frameId: z.string().optional().describe('Opaque CDP frame ID from browser_list_frames. Omit for top frame.') };
 const input = { ...framed, activate: z.boolean().optional().describe('Explicitly activate this TAB if input needs it. Never focuses its window or switches desktops.') };
@@ -27,7 +30,7 @@ async function sessionId() {
   if (activeSession) return activeSession;
   if (!startingSession) startingSession = (async () => {
     const workspace = process.env.PAIRED_BROWSER_WORKSPACE || process.cwd();
-    const params = { workspace, launch: process.env.PAIRED_BROWSER_AUTO_LAUNCH !== '0', ...(process.env.PAIRED_BROWSER_EDITOR_HWND ? { editorHwnd: process.env.PAIRED_BROWSER_EDITOR_HWND } : {}), ...(process.env.PAIRED_BROWSER_PROFILE_ID ? { profileId: process.env.PAIRED_BROWSER_PROFILE_ID } : {}), ...(process.env.PAIRED_BROWSER_WINDOW_ID ? { windowId: Number(process.env.PAIRED_BROWSER_WINDOW_ID) } : {}), ...(process.env.PAIRED_BROWSER_EDGE_PROFILE_DIRECTORY ? { edgeProfileDirectory: process.env.PAIRED_BROWSER_EDGE_PROFILE_DIRECTORY } : {}) };
+    const params = { workspace, ...(claude ? { claude } : {}), launch: process.env.PAIRED_BROWSER_AUTO_LAUNCH !== '0', ...(process.env.PAIRED_BROWSER_EDITOR_HWND ? { editorHwnd: process.env.PAIRED_BROWSER_EDITOR_HWND } : {}), ...(process.env.PAIRED_BROWSER_PROFILE_ID ? { profileId: process.env.PAIRED_BROWSER_PROFILE_ID } : {}), ...(process.env.PAIRED_BROWSER_WINDOW_ID ? { windowId: Number(process.env.PAIRED_BROWSER_WINDOW_ID) } : {}), ...(process.env.PAIRED_BROWSER_EDGE_PROFILE_DIRECTORY ? { edgeProfileDirectory: process.env.PAIRED_BROWSER_EDGE_PROFILE_DIRECTORY } : {}) };
     const result = await rpc('session.start', params);
     activeSession = result.sessionId;
     return activeSession;
@@ -39,19 +42,25 @@ async function action(method, args = {}) {
   catch (error) {
     // A broker restart forgets handles before anything is dispatched. Recreate once;
     // do not retry ROUTE_STALE or mutation timeouts, whose outcome may be unknown.
-    if (error.code !== 'SESSION_MISSING') throw error;
+    // Opening a page is safe to redo after ROUTE_STALE: the route is checked before anything is dispatched.
+    // This follows a Claude session that moved to another desktop. Its old tabs stay in the old Edge window.
+    if (claude && error.code === 'ROUTE_STALE' && method === 'page.open') await rpc('session.end', { sessionId: activeSession, cleanup: false });
+    else if (error.code !== 'SESSION_MISSING') throw error;
     activeSession = null;
     return rpc(method, { ...args, sessionId: await sessionId() });
   }
 }
 tool('browser_status', 'Read native editor/Edge desktop pairings and bridge registration. Does not open tabs or focus windows.', {}, async () => text(await rpc('doctor')), true);
-tool('browser_session', 'Show this adapter’s session, or end it. If no session exists yet, inspecting it may create one; creating a session can launch a new Edge window on the VS Code desktop when auto-launch is enabled.', { action: z.enum(['current', 'end']), cleanup: z.boolean().optional() }, async args => {
+tool('browser_session', 'Show this adapter’s session, or end it. If no session exists yet, inspecting it may create one; creating a session can launch a new Edge window on the VS Code or Claude window’s desktop when auto-launch is enabled.', { action: z.enum(['current', 'end']), cleanup: z.boolean().optional() }, async args => {
   if (args.action === 'current') return text({ sessionId: await sessionId(), ...(await rpc('session.list')) });
   if (!activeSession) return text({ ended: false, reason: 'No session created.' });
   const result = await rpc('session.end', { sessionId: activeSession, cleanup: args.cleanup !== false }); activeSession = null; return text(result);
 });
-tool('browser_open', 'Open a new owned tab in the verified paired Edge window. If no paired Edge window exists on the VS Code desktop, auto-launch may open a new Edge window there first. Background by default. Never focuses or resizes an existing window.', { url: z.string(), background: z.boolean().optional() }, async args => text(await action('page.open', args)));
+tool('browser_open', 'Open a new owned tab in the verified paired Edge window. If no paired Edge window exists on the VS Code or Claude window’s desktop, auto-launch may open a new Edge window there first. Background by default. Never focuses or resizes an existing window.', { url: z.string(), background: z.boolean().optional() }, async args => text(await action('page.open', args)));
 tool('browser_tabs', 'List only this session’s owned and explicitly borrowed pages.', {}, async () => text(await action('page.list')), true);
+tool('browser_reload_extension', 'Explicitly reload one unpacked extension by exact ID using its native Reload control in an owned or borrowed edge://extensions/ tab. Selects only that tab when inventory and accessibility prove it is the unique Extensions manager in the paired window. No WebUI scripting, browser restart, focus, address-bar input, or window movement. Requires explicit authorization to reload the target extension. expectedVersion verifies the loaded manifest version; inspect reads the target card without reloading. Reconnect the MCP adapter after installation to expose this tool.', {
+  pageId: z.string(), extensionId: z.string().regex(/^[a-p]{32}$/), expectedVersion: z.string().regex(/^\d+(\.\d+){0,3}$/).optional(), inspect: z.boolean().optional()
+}, async args => text(await reloadOwnedExtension({ ...args, sessionId: await sessionId() }, { rpc })));
 tool('browser_adopt', 'Explicitly borrow an existing tab in the paired window. Requires an exclusive lease. Borrowed tabs are never closed on cleanup.', { tabId: z.number().int() }, async args => text(await action('page.adopt', args)));
 tool('browser_snapshot', 'Read the owned page/frame DOM snapshot. No global active tab fallback.', framed, async args => text(await action('page.snapshot', args)), true);
 tool('browser_evaluate', 'Evaluate a JavaScript expression in this owned page/frame. Mutating expressions are not retried. Scripts are powerful; do not use them to bypass window/session routing.', { ...framed, expression: z.string() }, async args => text(await action('page.evaluate', args)));

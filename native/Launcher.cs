@@ -94,7 +94,7 @@ internal static class Launcher
     {
         var windows = Discovery.GetWindows();
         var editor = windows.FirstOrDefault(w => w.Hwnd == options.EditorHwnd &&
-            w.Process.Equals("Code", StringComparison.OrdinalIgnoreCase) && !string.IsNullOrWhiteSpace(w.StartTime));
+            Discovery.IsHostProcess(w.Process) && !string.IsNullOrWhiteSpace(w.StartTime));
         if (editor is null)
             return LaunchEdgeResult.Failure("EDITOR_MISSING",
                 "The requested VS Code editor window is no longer present.", options, false);

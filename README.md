@@ -83,6 +83,8 @@ Then remove the unpacked extension in Edge and stop the broker. The script does 
 
 When a session starts and no registered Edge window shares the VS Code desktop, the broker can launch **one new Edge window on that same desktop** and wait for the extension to pair it. The page operation that triggered session creation then continues normally.
 
+Sessions started by the Claude desktop app pair with their own Claude window instead of a VS Code window. A popped-out session uses the window named after it; every other session uses the main Claude window.
+
 Auto-launch is enabled by default in the MCP adapter. Disable it with `PAIRED_BROWSER_AUTO_LAUNCH=0` or `session start --no-launch`. It uses the already-running Edge profile, or the profile named by `PAIRED_BROWSER_EDGE_PROFILE_DIRECTORY` / `--edge-profile`; it never creates a new browser profile or user-data directory. Edge applies the profile choice when it starts a browser process. If Edge is already running in a different profile, close that instance first; otherwise Edge may route the new window to the running profile and no bridge may pair.
 
 Safety boundaries:
@@ -113,6 +115,21 @@ Reload the extension and reconnect the MCP in either case.
 The 0.3 extension advertises two internal operations, `internal_inventory` and `internal_pairing_activate`. They are broker-only and are not exposed as MCP tools or CLI methods. An older extension may still auto-pair in the common active-window case, but cannot be asked to refresh inventory or activate its own retained pairing page. `doctor` now also reports whether automatic launch is available, the launch and pairing timeouts, and the configured Edge profile directory.
 
 ## CLI workflow
+
+### Targeted unpacked-extension reload
+
+`reload-extension` uses Windows UI Automation to invoke only the **Reload** button of the exact extension ID on an explicitly leased Extensions manager tab. It supports unpacked extensions only. It does not permit browser-internal DOM evaluation, edit the address bar, focus or move Edge, switch desktops, restart the broker, or reload other extensions. The tab must be explicitly owned or borrowed by the calling session and remain in its verified paired window. If the manager is not active, the command can select it only when both browser inventory and native accessibility identify a single Extensions tab in that window. Ambiguous tabs require manual selection. This command does not create internal tabs or select arbitrary user tabs.
+
+Build the new helper side by side while the registered native messaging host remains running:
+
+```powershell
+dotnet build native/PairedBrowser.Native.csproj -c Release -o native/bin/Release/extension-dev
+node src/cli.js reload-extension <extension-id> --session <session-id> --page <leased-extensions-page-id> --expected-version <manifest-version>
+```
+
+The adapter prefers that side-by-side helper for this action only. `PAIRED_BROWSER_EXTENSION_NATIVE` can select another built helper. Add `--inspect` to read the requested card without reloading. A result reports the observed before/after manifest versions and whether Reload was invoked. An error after invocation has an uncertain mutation outcome; inspect before trying again. Browser permission prompts remain human decisions.
+
+The corresponding MCP tool is `browser_reload_extension`; reconnect the MCP adapter to expose it. Neither a broker restart nor a Paired Browser Bridge extension reload is needed. The supported UI contract is English Edge's Extensions list with its native accessible Reload controls. Other layouts fail rather than using generic UI input. Reloading Paired Browser Bridge itself disconnects its route and invalidates session handles; this command does not silently reconnect or adopt the old tabs.
 
 ```powershell
 $session = node .\src\cli.js session start --workspace "C:\Users\Administrator\workspace" | ConvertFrom-Json

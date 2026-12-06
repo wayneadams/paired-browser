@@ -7,10 +7,11 @@ import { startBroker } from './broker.js';
 import { errorObject, fail } from './errors.js';
 import { requireCaptureOptions } from './capture-options.js';
 import { renderOwnedDocument } from './document-renderer.js';
+import { reloadOwnedExtension } from './extension-reload.js';
 export function parse(argv) {
   const options = {}, words = [];
-  const booleans = new Set(['background', 'foreground', 'no-cleanup', 'no-launch', 'unpin', 'help', 'activate', 'ctrl', 'alt', 'shift', 'meta', 'clear', 'uncheck', 'hidden', 'focus-emulation', 'full-page']);
-  const valued = new Set(['session', 'page', 'workspace', 'editor-hwnd', 'profile', 'edge-profile', 'window', 'label', 'output', 'json', 'timeout', 'mode', 'frame', 'selector', 'text', 'text-gone', 'code', 'x', 'y', 'delta-x', 'delta-y', 'steps', 'container', 'max-rows', 'stable-rounds', 'scroll-step', 'event', 'since', 'ready-state', 'tab', 'filename']);
+  const booleans = new Set(['background', 'foreground', 'no-cleanup', 'no-launch', 'unpin', 'help', 'activate', 'ctrl', 'alt', 'shift', 'meta', 'clear', 'uncheck', 'hidden', 'focus-emulation', 'full-page', 'inspect']);
+  const valued = new Set(['session', 'page', 'workspace', 'editor-hwnd', 'profile', 'edge-profile', 'window', 'label', 'output', 'json', 'timeout', 'mode', 'frame', 'selector', 'text', 'text-gone', 'code', 'x', 'y', 'delta-x', 'delta-y', 'steps', 'container', 'max-rows', 'stable-rounds', 'scroll-step', 'event', 'since', 'ready-state', 'tab', 'filename', 'expected-version']);
   for (let i = 0; i < argv.length; i++) {
     const arg = argv[i];
     if (!arg.startsWith('--')) { words.push(arg); continue; }
@@ -55,6 +56,7 @@ const HELP = `Paired Browser — paired Edge or one-shot launch, explicit worksp
   node src/cli.js drop-file <selector> <absolute-file>... [--activate] --session <UUID>
   node src/cli.js download <URL> [--filename <relative-name>]|downloads|download-status <handle> --session <UUID>
   node src/cli.js rpc <method> --json <JSON-object>
+  node src/cli.js reload-extension <extensionId> --session <UUID> --page <extensions-page> [--expected-version <version>] [--inspect]
 
 Commands return JSON. Environment: PAIRED_BROWSER_SESSION, PAIRED_BROWSER_WORKSPACE,
 PAIRED_BROWSER_PIPE, PAIRED_BROWSER_TOKEN, PAIRED_BROWSER_NATIVE.
@@ -81,6 +83,11 @@ export async function main(argv = process.argv.slice(2)) {
   const integer = (value, name) => { const n = Number(value); if (!Number.isSafeInteger(n) || n < 0) fail('INVALID_ARGUMENT', `${name} must be a nonnegative integer.`); return n; };
   const finite = (value, name) => { const n = Number(value); if (!Number.isFinite(n)) fail('INVALID_ARGUMENT', `${name} must be finite.`); return n; };
   const applyModifiers = () => { for (const key of ['ctrl', 'alt', 'shift', 'meta']) if (o[key]) params[key] = true; };
+  if (command === 'reload-extension') {
+    const result = await reloadOwnedExtension({ ...params, extensionId: words[1], expectedVersion: o['expected-version'], inspect: !!o.inspect }, { rpc });
+    process.stdout.write(JSON.stringify(result, null, 2) + '\n');
+    return;
+  }
   if (command === 'render-document') {
     const allowed = new Set(['session', 'page', 'selector', 'full-page', 'output', 'timeout']);
     if (words.length !== 1 || Object.keys(o).some(key => !allowed.has(key))) fail('INVALID_ARGUMENT', 'render-document accepts only --session, --page, --selector, --full-page, --output, and --timeout. It never activates the paired tab.');
