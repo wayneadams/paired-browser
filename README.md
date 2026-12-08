@@ -132,7 +132,7 @@ The adapter prefers that side-by-side helper for this action only. `PAIRED_BROWS
 The corresponding MCP tool is `browser_reload_extension`; reconnect the MCP adapter to expose it. Neither a broker restart nor a Paired Browser Bridge extension reload is needed. The supported UI contract is English Edge's Extensions list with its native accessible Reload controls. Other layouts fail rather than using generic UI input. Reloading Paired Browser Bridge itself disconnects its route and invalidates session handles; this command does not silently reconnect or adopt the old tabs.
 
 ```powershell
-$session = node .\src\cli.js session start --workspace "C:\Users\Administrator\workspace" | ConvertFrom-Json
+$session = node .\src\cli.js session start --workspace "$env:USERPROFILE\workspace" | ConvertFrom-Json
 $env:PAIRED_BROWSER_SESSION = $session.sessionId
 
 node .\src\cli.js open https://example.com
@@ -149,7 +149,7 @@ Use `--editor-hwnd` when folder-title inference is ambiguous. `--profile` and `-
 When no paired Edge window exists on the editor desktop, `session start` launches one by default. Use `--edge-profile "Profile 1"` when the bridge extension is loaded in a non-default Edge profile, or `--no-launch` to require an already-paired window. The launched window's blank tab is an owned session page; `open` still creates a separate page for the URL.
 
 ```powershell
-node .\src\cli.js session start --workspace "C:\Users\Administrator\workspace" --editor-hwnd $EditorHwnd --profile $ProfileId --window $WindowId
+node .\src\cli.js session start --workspace "$env:USERPROFILE\workspace" --editor-hwnd $EditorHwnd --profile $ProfileId --window $WindowId
 node .\src\cli.js click "button[type=submit]" --session $SessionId
 node .\src\cli.js fill "input[name=email]" "person@example.com" --session $SessionId
 node .\src\cli.js screenshot --session $SessionId --activate --output ".\capture.png"
@@ -230,7 +230,7 @@ node .\src\cli.js wait --text "Saved" --timeout 10000
 node .\src\cli.js wait "#loading" --hidden
 node .\src\cli.js frames
 node .\src\cli.js extract-list "[role=listitem]" --max-rows 1000
-node .\src\cli.js upload "C:\Users\Administrator\workspace\paired-browser\package.json"
+node .\src\cli.js upload ".\package.json"
 node .\src\cli.js download https://example.com/report.pdf --filename "reports/report.pdf"
 ```
 

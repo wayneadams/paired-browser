@@ -2,9 +2,9 @@
   "mcp": {
     "paired-browser": {
       "type": "local",
-      "command": ["node", "C:\\Users\\Administrator\\workspace\\paired-browser\\src\\mcp.js"],
+      "command": ["node", "C:\\path\\to\\paired-browser\\src\\mcp.js"],
       "environment": {
-        "PAIRED_BROWSER_WORKSPACE": "C:\\Users\\Administrator\\workspace",
+        "PAIRED_BROWSER_WORKSPACE": "C:\\path\\to\\workspace",
         "PAIRED_BROWSER_AUTO_LAUNCH": "1"
       },
       "enabled": true,
